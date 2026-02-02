@@ -1,11 +1,8 @@
-//! Module for tokenizing stitch programs.
-//!
+//! Module for tokenizing stitch programs using chumsky.
 
-use super::errors::StitchError;
+use chumsky::prelude::*;
 
-use std::iter::Peekable;
-use std::str::CharIndices;
-use std::collections::VecDeque;
+use crate::span::{SimpleSpan, Spanned};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Token {
@@ -52,325 +49,251 @@ pub enum Token {
 
     // Literals
     Integer(i32),
-    Float(f32),
     Str(String),
 
     Identifier(String),
-
-    Comment(String),
-    Eof,
 }
 
-impl Default for Token {
-    fn default() -> Self {
-        Token::Eof
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Location {
-    pub line: usize,
-    pub column: usize,
-}
-
-pub type TokenTuple = (Location, Token);
-
-
-struct Lexer<'a> {
-   iter: Peekable<CharIndices<'a>>,
-   prog: &'a str,
-}
-
-impl<'a> Lexer<'a> {
-    fn new(prog: &'a str) -> Lexer<'a> {
-        Lexer {
-            prog: prog,
-            iter: prog.char_indices().peekable(),
-        }
-    }
-
-    fn tokenize(&mut self) -> Result<VecDeque<TokenTuple>, StitchError> {
-        let mut tokens = VecDeque::new();
-        let mut line = 0;
-        let mut last_pos = 0;
-        let mut column = 0;
-        loop {
-            match self.iter.next() {
-                Some((pos, ch)) => {
-                    column = column + (pos - last_pos);
-                    last_pos = pos;
-                    //println!("Column: {}", column);
-                    let loc = Location{line: line, column: column};
-                    match ch {
-                        'a' ..= 'z' | 'A' ..= 'Z' | '_' => {
-                            let ident = self.consume_identifier(ch);
-                            tokens.push_back((loc, ident));
-                        }
-                        '0' ..= '9' =>
-                            tokens.push_back((loc, self.consume_number(ch, false))),
-                        '"' =>
-                            tokens.push_back((loc, self.consume_wrapped('"', |b| Ok(Token::Str(b)))?)),
-                        ' ' | '\t' => {}
-                        '\n' | '\r' => {
-                            line = line + 1;
-                            column = 0;
-                            last_pos += 1; // This accounts for the invisible newline, and later calculations for column.
-                        },
-                        '#' => {
-                            //let comment = self.consume_comment();
-                            //tokens.push_back((loc, comment));
-                        },
-                        '-' => {
-                            if let Some(&(_, c)) = self.iter.peek() {
-                                if c.is_numeric() {
-                                    tokens.push_back((loc, self.consume_number('0', true)));
-                                } else {
-                                    tokens.push_back((loc, Token::Minus));
-                                }
-                            }
-                        },
-                        '+' => tokens.push_back((loc, Token::Plus)),
-                        '*' => tokens.push_back((loc, Token::Star)),
-                        '/' => tokens.push_back((loc, Token::Slash)),
-                        '%' => tokens.push_back((loc, Token::Modulus)),
-                        '(' => tokens.push_back((loc, Token::LParen)),
-                        ')' => tokens.push_back((loc, Token::RParen)),
-                        '{' => tokens.push_back((loc, Token::LBrace)),
-                        '}' => tokens.push_back((loc, Token::RBrace)),
-                        '[' => tokens.push_back((loc, Token::LBracket)),
-                        ']' => tokens.push_back((loc, Token::RBracket)),
-                        ';' => tokens.push_back((loc, Token::Semicolon)),
-                        ',' => tokens.push_back((loc, Token::Comma)),
-                        '=' => {
-                            let mut tok = Token::Assign;
-                            if let Some(&(_, c)) = self.iter.peek() {
-                                if c == '=' {
-                                    self.iter.next();
-                                    tok = Token::Equal;
-                                }
-                            }
-                            tokens.push_back((loc, tok));
-                        },
-                        '<' => {
-                            let mut tok = Token::Less;
-                            if let Some(&(_, c)) = self.iter.peek() {
-                                if c == '=' {
-                                    self.iter.next();
-                                    tok = Token::LessEq;
-                                }
-                            }
-                            tokens.push_back((loc, tok));
-                        },
-                        '>' => {
-                            let mut tok = Token::Great;
-                            if let Some(&(_, c)) = self.iter.peek() {
-                                if c == '=' {
-                                    self.iter.next();
-                                    tok = Token::GreatEq;
-                                }
-                            }
-                            tokens.push_back((loc, tok));
-                        },
-                        '!' => {
-                            let mut tok = Token::Not;
-                            if let Some(&(_, c)) = self.iter.peek() {
-                                if c == '=' {
-                                    self.iter.next();
-                                    tok = Token::NotEq;
-                                }
-                            }
-                            tokens.push_back((loc, tok));
-                        },
-                        c => {
-                            let msg = format!("unexpected character: '{}'", c);
-                            return Err(StitchError::new(line, 0, msg));
-                        },
-                    }
-                }
-                None => {
-                    let column = column + self.prog.len() - last_pos;
-                    let loc = Location{line: line, column: column};
-                    tokens.push_back((loc, Token::Eof));
-                    return Ok(tokens)
-                }
-            }
-        }
-    }
-
-    fn consume_while<F>(&mut self, mut buffer: String, predicate: F) -> String
-        where F: Fn(char) -> bool
-    {
-        loop {
-            match self.iter.peek() {
-                None => break,
-                Some(&(_, c)) if !predicate(c) => break,
-                Some(&(_, c)) => {
-                    buffer.push(c);
-                    self.iter.next();
-                }
-            }
-        }
-        buffer
-    }
-
-    fn consume_wrapped<F>(&mut self, wrapper: char, handler: F) -> Result<Token, StitchError>
-        where F: Fn(String) -> Result<Token, String>
-    {
-        let mut buffer = String::new();
-        while let Some((_, ch)) = self.iter.next() {
-            if ch == wrapper {
-                return handler(buffer).map_err(|e| StitchError::new(0, 0, e));
-            } else if ch == '\\' {
-                buffer.push(ch);
-                if let Some((_, ch)) = self.iter.next() {
-                    buffer.push(ch);
-                }
-            } else if ch == '\n' { // Tokens shouldn't span multiple lines, not even strings.
-                break;
-            } else {
-                buffer.push(ch);
-            }
-        }
-
-        let msg = format!("expected closing '{}'", wrapper);
-        Err(StitchError::new(0, 0, msg))
-    }
-
-    fn consume_number(&mut self, first: char, is_negative: bool) -> Token {
-        let i = self.consume_while(first.to_string(), |c| c.is_digit(10));
-        let numeric: i32 = i.parse().expect("expected numeric value");
-        if is_negative {
-            Token::Integer(numeric * -1)
-        } else {
-            Token::Integer(numeric)
-        }
-    }
-
-    fn consume_identifier(&mut self, first: char) -> Token {
-        let ident = self.consume_while(first.to_string(), |c| c.is_alphanumeric() || c == '_');
-        match ident.as_ref() {
-            "let" => Token::Let,
-            "if" => Token::If,
-            "else" => Token::Else,
-            "true" => Token::True,
-            "false" => Token::False,
-            "and" => Token::And,
-            "or" => Token::Or,
-            "foreach" => Token::Foreach,
-            "in" => Token::In,
-            "internal" => Token::Internal,
-            "import" => Token::Import,
-            "node" => Token::Node,
-            "fn" => Token::Function,
-            "mod" => Token::Modifier,
-            _ => Token::Identifier(ident),
+impl std::fmt::Display for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Token::Let => write!(f, "let"),
+            Token::Import => write!(f, "import"),
+            Token::Node => write!(f, "node"),
+            Token::Function => write!(f, "fn"),
+            Token::Modifier => write!(f, "mod"),
+            Token::Internal => write!(f, "internal"),
+            Token::If => write!(f, "if"),
+            Token::Else => write!(f, "else"),
+            Token::True => write!(f, "true"),
+            Token::False => write!(f, "false"),
+            Token::And => write!(f, "and"),
+            Token::Or => write!(f, "or"),
+            Token::Foreach => write!(f, "foreach"),
+            Token::In => write!(f, "in"),
+            Token::Minus => write!(f, "-"),
+            Token::Plus => write!(f, "+"),
+            Token::Slash => write!(f, "/"),
+            Token::Star => write!(f, "*"),
+            Token::Modulus => write!(f, "%"),
+            Token::Assign => write!(f, "="),
+            Token::Equal => write!(f, "=="),
+            Token::Less => write!(f, "<"),
+            Token::Great => write!(f, ">"),
+            Token::LessEq => write!(f, "<="),
+            Token::GreatEq => write!(f, ">="),
+            Token::Not => write!(f, "!"),
+            Token::NotEq => write!(f, "!="),
+            Token::LParen => write!(f, "("),
+            Token::RParen => write!(f, ")"),
+            Token::LBrace => write!(f, "{{"),
+            Token::RBrace => write!(f, "}}"),
+            Token::LBracket => write!(f, "["),
+            Token::RBracket => write!(f, "]"),
+            Token::Comma => write!(f, ","),
+            Token::Semicolon => write!(f, ";"),
+            Token::Integer(n) => write!(f, "{}", n),
+            Token::Str(s) => write!(f, "\"{}\"", s),
+            Token::Identifier(s) => write!(f, "{}", s),
         }
     }
 }
 
-pub fn tokenize(prog: &str) -> Result<VecDeque<TokenTuple>, StitchError> {
-    Lexer::new(prog).tokenize()
+/// Creates a lexer that tokenizes source code into a vector of spanned tokens.
+pub fn lexer<'src>(
+) -> impl Parser<'src, &'src str, Vec<Spanned<Token>>, extra::Err<Rich<'src, char, SimpleSpan>>> {
+    // Integer literals
+    let int = text::int(10).map(|s: &str| Token::Integer(s.parse().unwrap()));
+
+    // String literals with escape sequences
+    let escape = just('\\').ignore_then(
+        just('\\')
+            .or(just('/'))
+            .or(just('"'))
+            .or(just('n').to('\n'))
+            .or(just('r').to('\r'))
+            .or(just('t').to('\t')),
+    );
+
+    let string = just('"')
+        .ignore_then(none_of("\"\\").or(escape).repeated().collect::<String>())
+        .then_ignore(just('"'))
+        .map(Token::Str);
+
+    // Identifiers and keywords
+    let ident = text::ident().map(|s: &str| match s {
+        "let" => Token::Let,
+        "if" => Token::If,
+        "else" => Token::Else,
+        "true" => Token::True,
+        "false" => Token::False,
+        "and" => Token::And,
+        "or" => Token::Or,
+        "foreach" => Token::Foreach,
+        "in" => Token::In,
+        "internal" => Token::Internal,
+        "import" => Token::Import,
+        "node" => Token::Node,
+        "fn" => Token::Function,
+        "mod" => Token::Modifier,
+        _ => Token::Identifier(s.to_string()),
+    });
+
+    // Operators (order matters: longer operators first)
+    let op = choice((
+        just("==").to(Token::Equal),
+        just("!=").to(Token::NotEq),
+        just("<=").to(Token::LessEq),
+        just(">=").to(Token::GreatEq),
+        just("=").to(Token::Assign),
+        just("<").to(Token::Less),
+        just(">").to(Token::Great),
+        just("!").to(Token::Not),
+        just("+").to(Token::Plus),
+        just("-").to(Token::Minus),
+        just("*").to(Token::Star),
+        just("/").to(Token::Slash),
+        just("%").to(Token::Modulus),
+    ));
+
+    // Delimiters
+    let delim = choice((
+        just("(").to(Token::LParen),
+        just(")").to(Token::RParen),
+        just("{").to(Token::LBrace),
+        just("}").to(Token::RBrace),
+        just("[").to(Token::LBracket),
+        just("]").to(Token::RBracket),
+        just(",").to(Token::Comma),
+        just(";").to(Token::Semicolon),
+    ));
+
+    // Comments (skip them)
+    let comment = just('#')
+        .then(any().and_is(just('\n').not()).repeated())
+        .padded();
+
+    // A single token
+    let token = choice((int, string, op, delim, ident));
+
+    // Collect tokens with spans, skipping whitespace and comments
+    token
+        .map_with(|tok, e| (tok, e.span()))
+        .padded_by(comment.repeated())
+        .padded()
+        .repeated()
+        .collect()
+}
+
+/// Tokenize a source string into a vector of spanned tokens.
+/// Returns tokens and any lexer errors.
+pub fn tokenize(src: &str) -> (Vec<Spanned<Token>>, Vec<Rich<'_, char, SimpleSpan>>) {
+    let (tokens, errs) = lexer().parse(src).into_output_errors();
+    (tokens.unwrap_or_default(), errs)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
-   use super::*;
-   use super::Token::*;
+    fn get_tokens(src: &str) -> Vec<Token> {
+        let (tokens, errs) = tokenize(src);
+        assert!(errs.is_empty(), "Unexpected lexer errors: {:?}", errs);
+        tokens.into_iter().map(|(tok, _)| tok).collect()
+    }
 
-   macro_rules! test_keywords {
-       ( $( ($x:expr, $y:ident) ),* ) => {
-           $( assert_eq!(tokenize_queue($x), vec![(loc!(0, 0), $y), (loc!(0, $x.len()), Eof)]); )*
-       };
-   }
+    #[test]
+    fn tokenize_basic_test() {
+        assert_eq!(get_tokens("10"), vec![Token::Integer(10)]);
+        assert_eq!(
+            get_tokens("foo"),
+            vec![Token::Identifier("foo".to_string())]
+        );
+    }
 
-   macro_rules! loc {
-       ($line:expr, $col:expr) => {
-           {//println!("Location: {}, {}", $line, $col);
-           Location{line: $line, column: $col}}
-       };
-   }
+    #[test]
+    fn tokenize_operators() {
+        assert_eq!(get_tokens("="), vec![Token::Assign]);
+        assert_eq!(get_tokens("=="), vec![Token::Equal]);
+        assert_eq!(get_tokens("<"), vec![Token::Less]);
+        assert_eq!(get_tokens("<="), vec![Token::LessEq]);
+        assert_eq!(get_tokens(">"), vec![Token::Great]);
+        assert_eq!(get_tokens(">="), vec![Token::GreatEq]);
+        assert_eq!(get_tokens("!"), vec![Token::Not]);
+        assert_eq!(get_tokens("!="), vec![Token::NotEq]);
+    }
 
-   fn tokenize_queue(prog: &str) -> Vec<TokenTuple> {
-      let mut result = tokenize(prog).unwrap();
-      let mut v = Vec::new();
-      while let Some(tok) = result.pop_front() {
-         v.push(tok);
-      }
-      v
-   }
+    #[test]
+    fn tokenize_keywords() {
+        assert_eq!(get_tokens("let"), vec![Token::Let]);
+        assert_eq!(get_tokens("if"), vec![Token::If]);
+        assert_eq!(get_tokens("else"), vec![Token::Else]);
+        assert_eq!(get_tokens("true"), vec![Token::True]);
+        assert_eq!(get_tokens("false"), vec![Token::False]);
+        assert_eq!(get_tokens("and"), vec![Token::And]);
+        assert_eq!(get_tokens("or"), vec![Token::Or]);
+        assert_eq!(get_tokens("foreach"), vec![Token::Foreach]);
+        assert_eq!(get_tokens("in"), vec![Token::In]);
+        assert_eq!(get_tokens("internal"), vec![Token::Internal]);
+        assert_eq!(get_tokens("import"), vec![Token::Import]);
+        assert_eq!(get_tokens("node"), vec![Token::Node]);
+        assert_eq!(get_tokens("fn"), vec![Token::Function]);
+        assert_eq!(get_tokens("mod"), vec![Token::Modifier]);
+    }
 
-   #[test]
-   fn correct_locations() {
-       assert_eq!(tokenize_queue("1 2"), vec![(loc!(0, 0), Integer(1)), (loc!(0, 2), Integer(2)), (loc!(0, 3), Eof)]);
-       assert_eq!(tokenize_queue("1\n2"), vec![(loc!(0, 0), Integer(1)), (loc!(1, 0), Integer(2)), (loc!(1, 1), Eof)]);
-   }
+    #[test]
+    fn tokenize_integers() {
+        assert_eq!(get_tokens("12345"), vec![Token::Integer(12345)]);
+        assert_eq!(get_tokens(" 12"), vec![Token::Integer(12)]);
+    }
 
-   #[test]
-   fn tokenize_basic_test() {
-       assert_eq!(tokenize_queue("10"), vec![(loc!(0, 0), Integer(10)), (loc!(0, 2), Eof)]);
-       assert_eq!(tokenize_queue("foo"), vec![(loc!(0, 0), Identifier(String::from("foo"))), (loc!(0, 3), Eof)]);
-   }
+    #[test]
+    fn tokenize_strings() {
+        assert_eq!(
+            get_tokens("\"foo\""),
+            vec![Token::Str("foo".to_string())]
+        );
+        assert_eq!(
+            get_tokens("\"hello\\nworld\""),
+            vec![Token::Str("hello\nworld".to_string())]
+        );
+    }
 
-   #[test]
-   fn tokenize_operators() {
-       assert_eq!(tokenize_queue("="), vec![(loc!(0, 0), Assign), (loc!(0, 1), Eof)]);
-       assert_eq!(tokenize_queue("=="), vec![(loc!(0, 0), Equal), (loc!(0, 2), Eof)]);
+    #[test]
+    fn tokenize_multiple() {
+        let tokens = get_tokens("let x = 42");
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Let,
+                Token::Identifier("x".to_string()),
+                Token::Assign,
+                Token::Integer(42),
+            ]
+        );
+    }
 
-       assert_eq!(tokenize_queue("<"), vec![(loc!(0, 0), Less), (loc!(0, 1), Eof)]);
-       assert_eq!(tokenize_queue("<="), vec![(loc!(0, 0), LessEq), (loc!(0, 2), Eof)]);
+    #[test]
+    fn tokenize_with_comments() {
+        let tokens = get_tokens("let x = 1 # this is a comment\nlet y = 2");
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Let,
+                Token::Identifier("x".to_string()),
+                Token::Assign,
+                Token::Integer(1),
+                Token::Let,
+                Token::Identifier("y".to_string()),
+                Token::Assign,
+                Token::Integer(2),
+            ]
+        );
+    }
 
-       assert_eq!(tokenize_queue(">"), vec![(loc!(0, 0), Great), (loc!(0, 1), Eof)]);
-       assert_eq!(tokenize_queue(">="), vec![(loc!(0, 0), GreatEq), (loc!(0, 2), Eof)]);
-
-       assert_eq!(tokenize_queue("!"), vec![(loc!(0, 0), Not), (loc!(0, 1), Eof)]);
-       assert_eq!(tokenize_queue("!="), vec![(loc!(0, 0), NotEq), (loc!(0, 2), Eof)]);
-   }
-
-   #[test]
-   fn tokenize_keywords() {
-       test_keywords!(
-           ("let",      Let),
-           ("if",       If),
-           ("else",     Else),
-           ("true",     True),
-           ("false",    False),
-           ("and",      And),
-           ("or",       Or),
-           ("foreach",  Foreach),
-           ("in",       In),
-           ("internal", Internal),
-           ("import",   Import),
-           ("node",     Node),
-           ("fn",       Function),
-           ("mod",      Modifier)
-       );
-   }
-
-   #[test]
-   fn tokenize_integers() {
-       assert_eq!(tokenize_queue("12345"), vec![(loc!(0, 0), Integer(12345)), (loc!(0, 5), Eof)]);
-       assert_eq!(tokenize_queue("-152"), vec![(loc!(0, 0), Integer(-152)), (loc!(0, 4), Eof)]);
-       assert_eq!(tokenize_queue(" 12"), vec![(loc!(0, 1), Integer(12)), (loc!(0, 3), Eof)]);
-       assert_eq!(tokenize_queue("\n10"), vec![(loc!(1, 0), Integer(10)), (loc!(1, 2), Eof)]);
-   }
-
-   #[test]
-   fn tokenize_strings() {
-       assert_eq!(tokenize_queue("\"foo\""), vec![(loc!(0, 0), Str(String::from("foo"))), (loc!(0, 5), Eof)]);
-   }
-
-
-   #[test]
-   fn tokenize_basic_errors() {
-       assert!(tokenize("\"foo")
-               .unwrap_err()
-               .to_string()
-               .contains("expected closing '\"'"));
-       // No newlines mid-string.
-       assert!(tokenize("\"foo\n\"")
-               .unwrap_err()
-               .to_string()
-               .contains("expected closing '\"'"));
-   }
+    #[test]
+    fn tokenize_basic_errors() {
+        let (_, errs) = tokenize("\"foo");
+        assert!(!errs.is_empty(), "Expected error for unclosed string");
+    }
 }

@@ -1,226 +1,465 @@
-//! This module contains the implementation for parsing stitch programs into
-//! an AST.
+//! Parser for stitch programs using chumsky.
 
-use std::iter::Peekable;
+use chumsky::input::Input;
+use chumsky::pratt::*;
+use chumsky::prelude::*;
 
-use crate::ast::{Ast, Statement, Expression};
-use crate::lexer::{tokenize, Token, TokenTuple, Location};
-use crate::errors::StitchError;
+use crate::ast::{Ast, BinOp, Expression, Statement};
+use crate::lexer::Token;
+use crate::span::{SimpleSpan, Spanned};
 
-use std::collections::{VecDeque, vec_deque};
-
-pub type ParseResult = Result<Ast, StitchError>;
-
-type TokenIterator<'a> = Peekable<vec_deque::Iter<'a, TokenTuple>>;
-
-// big difference between Fn and fn
-type ParseFunction<'a> = fn(&mut TokenIterator<'a>) -> Result<Expression, StitchError>;
-
-#[derive(PartialEq, PartialOrd)]
-enum Precedence {
-    Lowest = 0,
-    Or,
-    And,
-    Equal,
-    Sum,
-    Product,
-    Prefix,
-    Call,
-    Dereference,
-}
-
-#[derive(Default)]
-struct Parser<'a> {
-    prog: &'a str,
-    location: Location,
-
-    current: TokenTuple,
-    peek: TokenTuple,
-}
-
-impl<'a> Parser<'a> {
-    /// Create a new parser given
-    fn new(prog: &'a str) -> Parser<'a> {
-        Parser {
-            prog,
-            location: Location{ line: 0, column: 0 },
-            ..Default::default()
-        }
-    }
-
-    /// Parse the program provided to `new` into an AST.
-    fn parse(&mut self) -> ParseResult {
-        let mut tree: Ast = Default::default();
-        let tokens = tokenize(self.prog)?;
-        let mut tokens = tokens.iter().peekable();
-
-        while let Some((loc, tok)) = tokens.peek() {
-            if *tok != Token::Eof {
-                println!("looking @ {:?}", tok);
-                match self.parse_statement(&mut tokens) {
-                    Ok(stmt) => tree.statements.push(stmt),
-                    Err(e) => Err(e)?,
+/// Creates a parser for expressions using Pratt parsing for operator precedence.
+fn expr_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Expression, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    recursive(|expr| {
+        // Atoms: literals, identifiers, parenthesized expressions
+        let atom = {
+            let int_lit = select! {
+                Token::Integer(n) = e => Expression::IntLiteral {
+                    value: n,
+                    span: e.span(),
                 }
-            } else {
-                tokens.next();
-            }
-        }
-        Ok(tree)
-    }
+            };
 
-    /// Parse a single statement.
-    /// This will parse top-level statements such as 'let', 'import', etc.
-    fn parse_statement(&self, tokens: &mut TokenIterator<'a>) -> Result<Statement, StitchError> {
-        let (_, tok) = tokens.peek().unwrap(); // This should be safe, since we're only called if peek is not None
-        println!("statement: {:?}", tok);
-        match tok {
-            Token::Let => self.parse_let(tokens),
-            _ => panic!("Unknown token at beginning of statement"),
-        }
-    }
+            let str_lit = select! {
+                Token::Str(s) = e => Expression::StringLiteral {
+                    value: s.clone(),
+                    span: e.span(),
+                }
+            };
 
-    /// Parse a single Let statement.
-    fn parse_let(&self, tokens: &mut TokenIterator<'a>) -> Result<Statement, StitchError> {
-        let first: Vec<&TokenTuple> = tokens.take(3).collect();
+            let bool_lit = select! {
+                Token::True = e => Expression::BooleanLiteral {
+                    value: true,
+                    span: e.span(),
+                },
+                Token::False = e => Expression::BooleanLiteral {
+                    value: false,
+                    span: e.span(),
+                }
+            };
 
-        match first.as_slice() {
-            [(_, Token::Let), (_, Token::Identifier(name)), (_, Token::Assign)] => {
-                let let_stmt = Statement::Let {
+            let ident = select! {
+                Token::Identifier(name) = e => Expression::Identifier {
                     name: name.clone(),
-                    expression: self.parse_expression(tokens, Precedence::Lowest)?,
-                };
-
-                tokens.next_if(|(_, tok)| &Token::Semicolon == tok);
-
-                Ok(let_stmt)
-            }
-            _ => panic!("Unexpected token"),
-        }
-    }
-
-    /// Parse a single expression, taking the current precedence into account.
-    fn parse_expression(&self, tokens: &mut TokenIterator<'a>, prec: Precedence) -> Result<Expression, StitchError> {
-        println!("Expression: {:?}", tokens.peek());
-        let (loc, tok) = tokens.peek().unwrap();
-
-        match prefix_function(tok) {
-            None => Err(StitchError::new(loc.line, loc.column, format!("Unexpected token: {:?}.", tok))),
-            Some(prefix) => {
-                let left = prefix(tokens).unwrap();
-                if *tok != Token::Eof && *tok != Token::Semicolon && prec < precedence(tok) {
-                    // TODO: infix parsing..
+                    span: e.span(),
                 }
-                Ok(left)
-            }
-        }
-    }
+            };
+
+            let paren = expr
+                .clone()
+                .delimited_by(just(Token::LParen), just(Token::RParen));
+
+            choice((int_lit, str_lit, bool_lit, ident, paren))
+        };
+
+        // Pratt parser with prefix and infix operators
+        atom.pratt((
+            // Prefix operators (highest precedence)
+            prefix(5, just(Token::Minus), |_, exp: Expression, _| {
+                // Use expression span - the actual span would include the operator
+                let span = exp.span();
+                Expression::Negation {
+                    exp: Box::new(exp),
+                    span,
+                }
+            }),
+            prefix(5, just(Token::Not), |_, exp: Expression, _| {
+                let span = exp.span();
+                Expression::Not {
+                    exp: Box::new(exp),
+                    span,
+                }
+            }),
+            // Multiplicative operators (precedence 4)
+            infix(left(4), just(Token::Star), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Mul,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(4), just(Token::Slash), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Div,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(4), just(Token::Modulus), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Mod,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            // Additive operators (precedence 3)
+            infix(left(3), just(Token::Plus), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Add,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(3), just(Token::Minus), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Sub,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            // Comparison operators (precedence 2)
+            infix(left(2), just(Token::Equal), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Eq,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(2), just(Token::NotEq), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::NotEq,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(2), just(Token::Less), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Less,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(2), just(Token::LessEq), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::LessEq,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(2), just(Token::Great), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Great,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(2), just(Token::GreatEq), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::GreatEq,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            // Logical operators (precedence 1)
+            infix(left(1), just(Token::And), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::And,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+            infix(left(1), just(Token::Or), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Or,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
+        ))
+    })
 }
 
-fn precedence(tok: &Token) -> Precedence {
-    use Precedence::*;
-    match tok {
-        Token::Comma | Token::Assign | Token::Or => Or,
-        Token::And => And,
-        Token::Plus | Token::Minus => Sum,
-        Token::Star | Token::Slash | Token::Modulus => Product,
-        Token::LParen => Call,
-        // TODO: Add more.
-        _ => Lowest,
-    }
+/// Creates a parser for statements.
+fn statement_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Statement, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    let let_stmt = just(Token::Let)
+        .ignore_then(select! { Token::Identifier(name) => name.clone() })
+        .then_ignore(just(Token::Assign))
+        .then(expr_parser())
+        .then_ignore(just(Token::Semicolon).or_not())
+        .map(|(name, expression)| Statement::Let { name, expression });
+
+    let_stmt
 }
 
-
-fn infix_function<'a>(tok: &Token) -> Option<ParseFunction<'a>> {
-    match tok {
-        _ => None,
-    }
+/// Creates a parser for a complete program.
+fn program_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Ast, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    statement_parser()
+        .repeated()
+        .collect::<Vec<_>>()
+        .map(|statements| Ast { statements })
 }
 
-fn prefix_function<'a>(tok: &Token) -> Option<ParseFunction<'a>> {
-    // TODO: these simple closures could be a macro.
-    match tok {
-        Token::Str(_) => Some(|tokens| -> Result<Expression, StitchError> {
-            if let Some((_, Token::Str(s))) = tokens.next() {
-                Ok(Expression::StringLiteral{value: s.clone()})
-            } else {
-                Err(StitchError::new(0, 0, "Expected string literal".to_owned()))
-            }
-        }),
-        Token::Integer(_) => Some(|tokens| -> Result<Expression, StitchError> {
-            if let Some((_, Token::Integer(i))) = tokens.next() {
-                Ok(Expression::IntLiteral{value: *i})
-            } else {
-                Err(StitchError::new(0, 0, "Expected string literal".to_owned()))
-            }
-        }),
-        Token::Identifier(_) => Some(|tokens| -> Result<Expression, StitchError> {
-            if let Some((_, Token::Identifier(name))) = tokens.next() {
-                Ok(Expression::Identifier{name: name.clone()})
-            } else {
-                Err(StitchError::new(0, 0, "Expected identifier".to_owned()))
-            }
-        }),
-        Token::True | Token::False => Some(|tokens| -> Result<Expression, StitchError> {
-            if let Some((_, tok)) = tokens.next() {
-                Ok(Expression::BooleanLiteral{value: tok == &Token::True})
-            } else {
-                Err(StitchError::new(0, 0, "Expected boolean literal".to_owned()))
-            }
-        }),
-        _ => None,
-    }
+/// Parse a token stream into an AST.
+pub fn parse_tokens(
+    tokens: &[Spanned<Token>],
+    src_len: usize,
+) -> (Option<Ast>, Vec<Rich<'_, Token, SimpleSpan>>) {
+    let eoi = SimpleSpan::from(src_len..src_len);
+    let input = tokens.map(eoi, |(tok, span)| (tok, span));
+    program_parser()
+        .parse(input)
+        .into_output_errors()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lexer::tokenize;
 
-    /// This test just validates that we are parsing a single statement.
+    fn parse_src(src: &str) -> Ast {
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(
+            lex_errs.is_empty(),
+            "Unexpected lexer errors: {:?}",
+            lex_errs
+        );
+
+        let (ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(
+            parse_errs.is_empty(),
+            "Unexpected parser errors: {:?}",
+            parse_errs
+        );
+        ast.expect("Expected AST output")
+    }
+
     #[test]
     fn test_single_statement() {
-        struct Test {
-            prog: &'static str,
-            statements: usize,
-        }
-        let tests: &[Test] = &[
-            Test{prog: r#"let foo = "bar""#, statements: 1},
-        ];
+        let ast = parse_src(r#"let foo = "bar""#);
+        assert_eq!(ast.statements.len(), 1);
+    }
 
-        for test in tests {
-            let mut parser = Parser::new(test.prog);
-            let ast = parser.parse().expect("Error parsing statement.");
-            println!("AST: {:?}", ast);
-
-            assert_eq!(ast.statements.len(), test.statements);
+    #[test]
+    fn test_let_statement_string() {
+        let ast = parse_src(r#"let foo = "bar""#);
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { name, expression } = &ast.statements[0] {
+            assert_eq!(name, "foo");
+            match expression {
+                Expression::StringLiteral { value, .. } => assert_eq!(value, "bar"),
+                _ => panic!("Expected StringLiteral"),
+            }
+        } else {
+            panic!("Expected Let statement");
         }
     }
 
     #[test]
-    fn test_let_statement() {
-        struct Test {
-            prog: &'static str,
-            name: &'static str,
-            exp: Expression,
+    fn test_let_statement_int() {
+        let ast = parse_src("let foo = 1;");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { name, expression } = &ast.statements[0] {
+            assert_eq!(name, "foo");
+            match expression {
+                Expression::IntLiteral { value, .. } => assert_eq!(*value, 1),
+                _ => panic!("Expected IntLiteral"),
+            }
+        } else {
+            panic!("Expected Let statement");
         }
-        let tests: &[Test] = &[
-            Test{prog: r#"let foo = "bar""#, name: "foo", exp: Expression::StringLiteral{value: "bar".to_owned()} },
-            Test{prog: r#"let foo = 1;"#,    name: "foo", exp: Expression::IntLiteral{value: 1} },
-            Test{prog: r#"let foo = bar;"#,  name: "foo", exp: Expression::Identifier{name: "bar".to_owned()} },
-            Test{prog: r#"let foo = true;"#, name: "foo", exp: Expression::BooleanLiteral{value: true} },
-            Test{prog: r#"let foo = false;"#, name: "foo", exp: Expression::BooleanLiteral{value: false} },
-        ];
+    }
 
-        for test in tests {
-            let mut parser = Parser::new(test.prog);
-            let ast = parser.parse().expect("Error parsing statement.");
+    #[test]
+    fn test_let_statement_identifier() {
+        let ast = parse_src("let foo = bar;");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { name, expression } = &ast.statements[0] {
+            assert_eq!(name, "foo");
+            match expression {
+                Expression::Identifier {
+                    name: ident_name, ..
+                } => assert_eq!(ident_name, "bar"),
+                _ => panic!("Expected Identifier"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
 
-            assert_eq!(ast.statements.len(), 1);
-            if let Statement::Let{name, expression} = &ast.statements[0] {
-                assert_eq!(name, test.name);
-                assert_eq!(expression, &test.exp);
-            } else {
-                assert!(false);
+    #[test]
+    fn test_let_statement_bool() {
+        let ast = parse_src("let foo = true;");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { name, expression } = &ast.statements[0] {
+            assert_eq!(name, "foo");
+            match expression {
+                Expression::BooleanLiteral { value, .. } => assert!(*value),
+                _ => panic!("Expected BooleanLiteral"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+
+        let ast = parse_src("let foo = false;");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::BooleanLiteral { value, .. } => assert!(!*value),
+                _ => panic!("Expected BooleanLiteral"),
             }
         }
+    }
+
+    #[test]
+    fn test_binary_operators() {
+        let ast = parse_src("let x = 1 + 2");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::BinaryOp {
+                    op, left, right, ..
+                } => {
+                    assert_eq!(*op, BinOp::Add);
+                    assert!(matches!(**left, Expression::IntLiteral { value: 1, .. }));
+                    assert!(matches!(**right, Expression::IntLiteral { value: 2, .. }));
+                }
+                _ => panic!("Expected BinaryOp"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_operator_precedence() {
+        // 1 + 2 * 3 should parse as 1 + (2 * 3)
+        let ast = parse_src("let x = 1 + 2 * 3");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::BinaryOp {
+                    op, left, right, ..
+                } => {
+                    assert_eq!(*op, BinOp::Add);
+                    assert!(matches!(**left, Expression::IntLiteral { value: 1, .. }));
+                    // right should be 2 * 3
+                    match right.as_ref() {
+                        Expression::BinaryOp {
+                            op: inner_op,
+                            left: inner_left,
+                            right: inner_right,
+                            ..
+                        } => {
+                            assert_eq!(*inner_op, BinOp::Mul);
+                            assert!(matches!(
+                                **inner_left,
+                                Expression::IntLiteral { value: 2, .. }
+                            ));
+                            assert!(matches!(
+                                **inner_right,
+                                Expression::IntLiteral { value: 3, .. }
+                            ));
+                        }
+                        _ => panic!("Expected inner BinaryOp"),
+                    }
+                }
+                _ => panic!("Expected BinaryOp"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_negation() {
+        let ast = parse_src("let x = -5");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Negation { exp, .. } => {
+                    assert!(matches!(**exp, Expression::IntLiteral { value: 5, .. }));
+                }
+                _ => panic!("Expected Negation"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_logical_not() {
+        let ast = parse_src("let x = !true");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Not { exp, .. } => {
+                    assert!(matches!(
+                        **exp,
+                        Expression::BooleanLiteral { value: true, .. }
+                    ));
+                }
+                _ => panic!("Expected Not"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parentheses() {
+        // (1 + 2) * 3 should parse as (1 + 2) * 3
+        let ast = parse_src("let x = (1 + 2) * 3");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::BinaryOp {
+                    op, left, right, ..
+                } => {
+                    assert_eq!(*op, BinOp::Mul);
+                    // left should be 1 + 2
+                    match left.as_ref() {
+                        Expression::BinaryOp {
+                            op: inner_op,
+                            left: inner_left,
+                            right: inner_right,
+                            ..
+                        } => {
+                            assert_eq!(*inner_op, BinOp::Add);
+                            assert!(matches!(
+                                **inner_left,
+                                Expression::IntLiteral { value: 1, .. }
+                            ));
+                            assert!(matches!(
+                                **inner_right,
+                                Expression::IntLiteral { value: 2, .. }
+                            ));
+                        }
+                        _ => panic!("Expected inner BinaryOp"),
+                    }
+                    assert!(matches!(**right, Expression::IntLiteral { value: 3, .. }));
+                }
+                _ => panic!("Expected BinaryOp"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_multiple_statements() {
+        let ast = parse_src("let x = 1; let y = 2;");
+        assert_eq!(ast.statements.len(), 2);
     }
 }

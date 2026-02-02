@@ -1,21 +1,114 @@
+//! AST node types for stitch programs.
+
+use crate::span::SimpleSpan;
+
 #[derive(Default, Debug)]
 pub struct Ast {
     pub statements: Vec<Statement>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Statement {
-    Let { name: String, expression: Expression},
-    Foo,
+    Let {
+        name: String,
+        expression: Expression,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BinOp {
+    // Arithmetic
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+
+    // Comparison
+    Eq,
+    NotEq,
+    Less,
+    LessEq,
+    Great,
+    GreatEq,
+
+    // Logical
+    And,
+    Or,
+}
+
+impl std::fmt::Display for BinOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BinOp::Add => write!(f, "+"),
+            BinOp::Sub => write!(f, "-"),
+            BinOp::Mul => write!(f, "*"),
+            BinOp::Div => write!(f, "/"),
+            BinOp::Mod => write!(f, "%"),
+            BinOp::Eq => write!(f, "=="),
+            BinOp::NotEq => write!(f, "!="),
+            BinOp::Less => write!(f, "<"),
+            BinOp::LessEq => write!(f, "<="),
+            BinOp::Great => write!(f, ">"),
+            BinOp::GreatEq => write!(f, ">="),
+            BinOp::And => write!(f, "and"),
+            BinOp::Or => write!(f, "or"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Expression {
-    Identifier { name: String },
+    Identifier {
+        name: String,
+        span: SimpleSpan,
+    },
 
-    StringLiteral { value: String },
-    IntLiteral { value: i32 },
-    BooleanLiteral { value: bool },
+    StringLiteral {
+        value: String,
+        span: SimpleSpan,
+    },
+    IntLiteral {
+        value: i32,
+        span: SimpleSpan,
+    },
+    BooleanLiteral {
+        value: bool,
+        span: SimpleSpan,
+    },
 
-    Negation { exp: Box<Expression> },
+    /// Unary negation: -expr
+    Negation {
+        exp: Box<Expression>,
+        span: SimpleSpan,
+    },
+
+    /// Logical not: !expr
+    Not {
+        exp: Box<Expression>,
+        span: SimpleSpan,
+    },
+
+    /// Binary operation: left op right
+    BinaryOp {
+        op: BinOp,
+        left: Box<Expression>,
+        right: Box<Expression>,
+        span: SimpleSpan,
+    },
+}
+
+impl Expression {
+    /// Get the span of this expression.
+    pub fn span(&self) -> SimpleSpan {
+        match self {
+            Expression::Identifier { span, .. } => *span,
+            Expression::StringLiteral { span, .. } => *span,
+            Expression::IntLiteral { span, .. } => *span,
+            Expression::BooleanLiteral { span, .. } => *span,
+            Expression::Negation { span, .. } => *span,
+            Expression::Not { span, .. } => *span,
+            Expression::BinaryOp { span, .. } => *span,
+        }
+    }
 }

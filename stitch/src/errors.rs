@@ -1,48 +1,45 @@
-//! Stitch Errors
-//!
+//! Error reporting using ariadne for pretty error output.
 
-use std::error::Error;
-use std::fmt;
+use ariadne::{Color, Label, Report, ReportKind, Source};
+use chumsky::error::Rich;
 
+use crate::lexer::Token;
+use crate::span::SimpleSpan;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct StitchError {
-    /// Absolute character position.
-    pub offset: usize,
-    /// Line number in the program source.
-    pub line: usize,
-    /// Column number in the current line.
-    pub column: usize,
-    /// The line of code where the error is identified.
-    pub source: String,
-    pub reason: String,
-}
+/// Report lexer errors using ariadne.
+pub fn report_lex_errors(src: &str, filename: &str, errors: Vec<Rich<'_, char, SimpleSpan>>) {
+    for err in errors {
+        let span = err.span();
+        let msg = format!("{:?}", err.reason());
 
-impl StitchError {
-    pub fn new(line: usize, col: usize, reason: String) -> Self {
-        StitchError {
-            offset: 0,
-            line: line,
-            column: col,
-            source: String::from(""),
-            reason: reason,
-        }
+        Report::build(ReportKind::Error, filename, span.start)
+            .with_message("Lexer error")
+            .with_label(
+                Label::new((filename, span.start..span.end))
+                    .with_message(msg)
+                    .with_color(Color::Red),
+            )
+            .finish()
+            .eprint((filename, Source::from(src)))
+            .unwrap();
     }
 }
 
-impl Error for StitchError {
-    fn description(&self) -> &str {
-        "Errors are not implemented"
+/// Report parser errors using ariadne.
+pub fn report_parse_errors(src: &str, filename: &str, errors: Vec<Rich<'_, Token, SimpleSpan>>) {
+    for err in errors {
+        let span = err.span();
+        let msg = format!("{:?}", err.reason());
+
+        Report::build(ReportKind::Error, filename, span.start)
+            .with_message("Parse error")
+            .with_label(
+                Label::new((filename, span.start..span.end))
+                    .with_message(msg)
+                    .with_color(Color::Red),
+            )
+            .finish()
+            .eprint((filename, Source::from(src)))
+            .unwrap();
     }
-}
-
-impl fmt::Display for StitchError {
-    fn fmt(&self, fmt: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-        write!(fmt, "{}:{}: {}", self.line, self.column, self.reason)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-
 }
