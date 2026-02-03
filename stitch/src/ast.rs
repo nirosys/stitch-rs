@@ -121,6 +121,19 @@ pub enum Expression {
         else_branch: Option<Box<Expression>>,
         span: SimpleSpan,
     },
+
+    /// Map literal: {"key": expr, ...}
+    MapLiteral {
+        entries: Vec<(String, Expression)>,
+        span: SimpleSpan,
+    },
+
+    /// Index/subscript access: expr[expr]
+    Index {
+        object: Box<Expression>,
+        index: Box<Expression>,
+        span: SimpleSpan,
+    },
 }
 
 impl Expression {
@@ -137,6 +150,8 @@ impl Expression {
             Expression::BinaryOp { span, .. } => *span,
             Expression::Block { span, .. } => *span,
             Expression::If { span, .. } => *span,
+            Expression::MapLiteral { span, .. } => *span,
+            Expression::Index { span, .. } => *span,
         }
     }
 }

@@ -110,11 +110,42 @@ where
                     span: e.span(),
                 });
 
-            choice((int_lit, str_lit, bool_lit, ident, list_lit, paren, if_expr, block))
+            // Map literal: {"key": expr, ...}
+            // We need to distinguish from block expressions - maps have string:expr pairs
+            let map_entry = select! { Token::Str(s) => s.clone() }
+                .then_ignore(just(Token::Colon))
+                .then(expr.clone());
+
+            let map_lit = map_entry
+                .separated_by(just(Token::Comma))
+                .allow_trailing()
+                .collect::<Vec<_>>()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace))
+                .map_with(|entries, e| Expression::MapLiteral {
+                    entries,
+                    span: e.span(),
+                });
+
+            // Note: map_lit must come before block to try it first (maps start with { "string": )
+            choice((int_lit, str_lit, bool_lit, ident, list_lit, paren, if_expr, map_lit, block))
         };
 
-        // Pratt parser with prefix and infix operators
+        // Pratt parser with prefix, postfix, and infix operators
         atom.pratt((
+            // Postfix index access (highest precedence)
+            postfix(
+                6,
+                expr.clone()
+                    .delimited_by(just(Token::LBracket), just(Token::RBracket)),
+                |object: Expression, index: Expression, _| {
+                    let span = SimpleSpan::from(object.span().start..index.span().end);
+                    Expression::Index {
+                        object: Box::new(object),
+                        index: Box::new(index),
+                        span,
+                    }
+                },
+            ),
             // Prefix operators (highest precedence)
             prefix(5, just(Token::Minus), |_, exp: Expression, _| {
                 // Use expression span - the actual span would include the operator
@@ -867,6 +898,61 @@ mod tests {
     }
 
     #[test]
+    fn test_block_with_semicolon_no_value() {
+        // { 3; } has no return value - the 3 becomes a statement
+        let ast = parse_src("let x = { 3; }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Block {
+                    statements, value, ..
+                } => {
+                    // 3; becomes an expression statement
+                    assert_eq!(statements.len(), 1);
+                    assert!(matches!(
+                        &statements[0],
+                        Statement::Expression {
+                            expression: Expression::IntLiteral { value: 3, .. }
+                        }
+                    ));
+                    // No return value
+                    assert!(value.is_none());
+                }
+                _ => panic!("Expected Block expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_block_value_vs_statement() {
+        // { 3 } returns 3, { 3; } does not
+        let ast_with_value = parse_src("{ 3 }");
+        let ast_no_value = parse_src("{ 3; }");
+
+        // With value
+        if let Statement::Expression {
+            expression: Expression::Block { value, .. },
+        } = &ast_with_value.statements[0]
+        {
+            assert!(value.is_some(), "{{ 3 }} should have a value");
+        } else {
+            panic!("Expected Block");
+        }
+
+        // Without value
+        if let Statement::Expression {
+            expression: Expression::Block { value, .. },
+        } = &ast_no_value.statements[0]
+        {
+            assert!(value.is_none(), "{{ 3; }} should NOT have a value");
+        } else {
+            panic!("Expected Block");
+        }
+    }
+
+    #[test]
     fn test_block_with_statements() {
         let ast = parse_src("let x = { let a = 1; let b = 2; a }");
         assert_eq!(ast.statements.len(), 1);
@@ -947,6 +1033,235 @@ mod tests {
             ));
         } else {
             panic!("Expected Expression statement with Block");
+        }
+    }
+
+    // Map literal tests
+
+    #[test]
+    fn test_empty_map() {
+        let ast = parse_src("let x = {}");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::MapLiteral { entries, .. } => {
+                    assert!(entries.is_empty());
+                }
+                _ => panic!("Expected MapLiteral, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_single_entry_map() {
+        let ast = parse_src(r#"let x = {"foo": 1}"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::MapLiteral { entries, .. } => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].0, "foo");
+                    assert!(matches!(entries[0].1, Expression::IntLiteral { value: 1, .. }));
+                }
+                _ => panic!("Expected MapLiteral, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_multiple_entry_map() {
+        let ast = parse_src(r#"let x = {"foo": 1, "bar": 2}"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::MapLiteral { entries, .. } => {
+                    assert_eq!(entries.len(), 2);
+                    assert_eq!(entries[0].0, "foo");
+                    assert!(matches!(entries[0].1, Expression::IntLiteral { value: 1, .. }));
+                    assert_eq!(entries[1].0, "bar");
+                    assert!(matches!(entries[1].1, Expression::IntLiteral { value: 2, .. }));
+                }
+                _ => panic!("Expected MapLiteral, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_map_trailing_comma() {
+        let ast = parse_src(r#"let x = {"foo": 1,}"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::MapLiteral { entries, .. } => {
+                    assert_eq!(entries.len(), 1);
+                }
+                _ => panic!("Expected MapLiteral, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_nested_maps() {
+        let ast = parse_src(r#"let x = {"outer": {"inner": 1}}"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::MapLiteral { entries, .. } => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].0, "outer");
+                    match &entries[0].1 {
+                        Expression::MapLiteral { entries: inner, .. } => {
+                            assert_eq!(inner.len(), 1);
+                            assert_eq!(inner[0].0, "inner");
+                            assert!(matches!(inner[0].1, Expression::IntLiteral { value: 1, .. }));
+                        }
+                        _ => panic!("Expected nested MapLiteral"),
+                    }
+                }
+                _ => panic!("Expected MapLiteral, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_map_with_expression_values() {
+        let ast = parse_src(r#"let x = {"sum": 1 + 2}"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::MapLiteral { entries, .. } => {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0].0, "sum");
+                    match &entries[0].1 {
+                        Expression::BinaryOp { op, .. } => {
+                            assert_eq!(*op, BinOp::Add);
+                        }
+                        _ => panic!("Expected BinaryOp for value"),
+                    }
+                }
+                _ => panic!("Expected MapLiteral, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    // Index access tests
+
+    #[test]
+    fn test_simple_index() {
+        let ast = parse_src(r#"let y = x["foo"]"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Index { object, index, .. } => {
+                    assert!(matches!(
+                        **object,
+                        Expression::Identifier { ref name, .. } if name == "x"
+                    ));
+                    assert!(matches!(
+                        **index,
+                        Expression::StringLiteral { ref value, .. } if value == "foo"
+                    ));
+                }
+                _ => panic!("Expected Index, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_chained_index() {
+        let ast = parse_src(r#"let z = x["a"]["b"]"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Index { object, index, .. } => {
+                    // The outer index is ["b"]
+                    assert!(matches!(
+                        **index,
+                        Expression::StringLiteral { ref value, .. } if value == "b"
+                    ));
+                    // The object is x["a"]
+                    match object.as_ref() {
+                        Expression::Index {
+                            object: inner_obj,
+                            index: inner_idx,
+                            ..
+                        } => {
+                            assert!(matches!(
+                                **inner_obj,
+                                Expression::Identifier { ref name, .. } if name == "x"
+                            ));
+                            assert!(matches!(
+                                **inner_idx,
+                                Expression::StringLiteral { ref value, .. } if value == "a"
+                            ));
+                        }
+                        _ => panic!("Expected inner Index"),
+                    }
+                }
+                _ => panic!("Expected Index, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_index_on_literal() {
+        let ast = parse_src(r#"let y = {"foo": 1}["foo"]"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Index { object, index, .. } => {
+                    assert!(matches!(**object, Expression::MapLiteral { .. }));
+                    assert!(matches!(
+                        **index,
+                        Expression::StringLiteral { ref value, .. } if value == "foo"
+                    ));
+                }
+                _ => panic!("Expected Index, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_index_with_int() {
+        // Index can also use integer (for list access)
+        let ast = parse_src("let y = x[0]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Index { object, index, .. } => {
+                    assert!(matches!(
+                        **object,
+                        Expression::Identifier { ref name, .. } if name == "x"
+                    ));
+                    assert!(matches!(**index, Expression::IntLiteral { value: 0, .. }));
+                }
+                _ => panic!("Expected Index, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_index_with_expression() {
+        let ast = parse_src("let y = x[1 + 2]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Index { index, .. } => {
+                    assert!(matches!(**index, Expression::BinaryOp { op: BinOp::Add, .. }));
+                }
+                _ => panic!("Expected Index, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
         }
     }
 }

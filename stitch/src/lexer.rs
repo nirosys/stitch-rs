@@ -46,6 +46,7 @@ pub enum Token {
     RBracket,
     Comma,
     Semicolon,
+    Colon,
 
     // Literals
     Integer(i32),
@@ -92,6 +93,7 @@ impl std::fmt::Display for Token {
             Token::RBracket => write!(f, "]"),
             Token::Comma => write!(f, ","),
             Token::Semicolon => write!(f, ";"),
+            Token::Colon => write!(f, ":"),
             Token::Integer(n) => write!(f, "{}", n),
             Token::Str(s) => write!(f, "\"{}\"", s),
             Token::Identifier(s) => write!(f, "{}", s),
@@ -166,6 +168,7 @@ pub fn lexer<'src>(
         just("]").to(Token::RBracket),
         just(",").to(Token::Comma),
         just(";").to(Token::Semicolon),
+        just(":").to(Token::Colon),
     ));
 
     // Comments (skip them)
@@ -295,5 +298,25 @@ mod tests {
     fn tokenize_basic_errors() {
         let (_, errs) = tokenize("\"foo");
         assert!(!errs.is_empty(), "Expected error for unclosed string");
+    }
+
+    #[test]
+    fn tokenize_colon() {
+        assert_eq!(get_tokens(":"), vec![Token::Colon]);
+    }
+
+    #[test]
+    fn tokenize_map_literal() {
+        let tokens = get_tokens(r#"{"foo": 10}"#);
+        assert_eq!(
+            tokens,
+            vec![
+                Token::LBrace,
+                Token::Str("foo".to_string()),
+                Token::Colon,
+                Token::Integer(10),
+                Token::RBrace,
+            ]
+        );
     }
 }
