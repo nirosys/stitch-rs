@@ -15,6 +15,52 @@ where
     I: Input<'tokens, Token = Token, Span = SimpleSpan>,
 {
     recursive(|expr| {
+        // Block expression: { statements... final_expr? }
+        let block = recursive(|_block| {
+            let let_stmt = just(Token::Let)
+                .ignore_then(select! { Token::Identifier(name) => name.clone() })
+                .then_ignore(just(Token::Assign))
+                .then(expr.clone())
+                .then_ignore(just(Token::Semicolon).or_not())
+                .map(|(name, expression)| Statement::Let { name, expression });
+
+            let expr_stmt = expr
+                .clone()
+                .then_ignore(just(Token::Semicolon))
+                .map(|expression| Statement::Expression { expression });
+
+            let block_statement = choice((let_stmt, expr_stmt));
+
+            block_statement
+                .repeated()
+                .collect::<Vec<_>>()
+                .then(expr.clone().or_not())
+                .delimited_by(just(Token::LBrace), just(Token::RBrace))
+                .map_with(|(statements, value), e| Expression::Block {
+                    statements,
+                    value: value.map(Box::new),
+                    span: e.span(),
+                })
+        });
+
+        // If expression: if cond { ... } else { ... }
+        let if_expr = recursive(|if_expr| {
+            just(Token::If)
+                .ignore_then(expr.clone())
+                .then(block.clone())
+                .then(
+                    just(Token::Else)
+                        .ignore_then(if_expr.clone().or(block.clone()))
+                        .or_not(),
+                )
+                .map_with(|((condition, then_branch), else_branch), e| Expression::If {
+                    condition: Box::new(condition),
+                    then_branch: Box::new(then_branch),
+                    else_branch: else_branch.map(Box::new),
+                    span: e.span(),
+                })
+        });
+
         // Atoms: literals, identifiers, parenthesized expressions
         let atom = {
             let int_lit = select! {
@@ -53,7 +99,18 @@ where
                 .clone()
                 .delimited_by(just(Token::LParen), just(Token::RParen));
 
-            choice((int_lit, str_lit, bool_lit, ident, paren))
+            let list_lit = expr
+                .clone()
+                .separated_by(just(Token::Comma))
+                .allow_trailing()
+                .collect::<Vec<_>>()
+                .delimited_by(just(Token::LBracket), just(Token::RBracket))
+                .map_with(|elements, e| Expression::ListLiteral {
+                    elements,
+                    span: e.span(),
+                });
+
+            choice((int_lit, str_lit, bool_lit, ident, list_lit, paren, if_expr, block))
         };
 
         // Pratt parser with prefix and infix operators
@@ -212,7 +269,12 @@ where
         .then_ignore(just(Token::Semicolon).or_not())
         .map(|(name, expression)| Statement::Let { name, expression });
 
-    let_stmt
+    let expr_stmt = expr_parser()
+        .then_ignore(just(Token::Semicolon).or_not())
+        .map(|expression| Statement::Expression { expression });
+
+    // Try let_stmt first, then fall back to expr_stmt
+    choice((let_stmt, expr_stmt))
 }
 
 /// Creates a parser for a complete program.
@@ -461,5 +523,430 @@ mod tests {
     fn test_multiple_statements() {
         let ast = parse_src("let x = 1; let y = 2;");
         assert_eq!(ast.statements.len(), 2);
+    }
+
+    #[test]
+    fn test_empty_list() {
+        let ast = parse_src("let x = []");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::ListLiteral { elements, .. } => {
+                    assert!(elements.is_empty());
+                }
+                _ => panic!("Expected ListLiteral"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_single_element_list() {
+        let ast = parse_src("let x = [1]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::ListLiteral { elements, .. } => {
+                    assert_eq!(elements.len(), 1);
+                    assert!(matches!(elements[0], Expression::IntLiteral { value: 1, .. }));
+                }
+                _ => panic!("Expected ListLiteral"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_multiple_element_list() {
+        let ast = parse_src("let x = [1, 2, 3]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::ListLiteral { elements, .. } => {
+                    assert_eq!(elements.len(), 3);
+                    assert!(matches!(elements[0], Expression::IntLiteral { value: 1, .. }));
+                    assert!(matches!(elements[1], Expression::IntLiteral { value: 2, .. }));
+                    assert!(matches!(elements[2], Expression::IntLiteral { value: 3, .. }));
+                }
+                _ => panic!("Expected ListLiteral"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_list_trailing_comma() {
+        let ast = parse_src("let x = [1, 2, 3,]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::ListLiteral { elements, .. } => {
+                    assert_eq!(elements.len(), 3);
+                }
+                _ => panic!("Expected ListLiteral"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_list_mixed_types() {
+        let ast = parse_src(r#"let x = [1, "hello", true]"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::ListLiteral { elements, .. } => {
+                    assert_eq!(elements.len(), 3);
+                    assert!(matches!(elements[0], Expression::IntLiteral { value: 1, .. }));
+                    assert!(matches!(elements[1], Expression::StringLiteral { .. }));
+                    assert!(matches!(elements[2], Expression::BooleanLiteral { value: true, .. }));
+                }
+                _ => panic!("Expected ListLiteral"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_nested_lists() {
+        let ast = parse_src("let x = [[1, 2], [3, 4]]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::ListLiteral { elements, .. } => {
+                    assert_eq!(elements.len(), 2);
+                    // Check first nested list
+                    match &elements[0] {
+                        Expression::ListLiteral { elements: inner, .. } => {
+                            assert_eq!(inner.len(), 2);
+                            assert!(matches!(inner[0], Expression::IntLiteral { value: 1, .. }));
+                            assert!(matches!(inner[1], Expression::IntLiteral { value: 2, .. }));
+                        }
+                        _ => panic!("Expected nested ListLiteral"),
+                    }
+                    // Check second nested list
+                    match &elements[1] {
+                        Expression::ListLiteral { elements: inner, .. } => {
+                            assert_eq!(inner.len(), 2);
+                            assert!(matches!(inner[0], Expression::IntLiteral { value: 3, .. }));
+                            assert!(matches!(inner[1], Expression::IntLiteral { value: 4, .. }));
+                        }
+                        _ => panic!("Expected nested ListLiteral"),
+                    }
+                }
+                _ => panic!("Expected ListLiteral"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_list_with_expressions() {
+        let ast = parse_src("let x = [1 + 2, 3 * 4]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::ListLiteral { elements, .. } => {
+                    assert_eq!(elements.len(), 2);
+                    // First element should be 1 + 2
+                    match &elements[0] {
+                        Expression::BinaryOp { op, .. } => {
+                            assert_eq!(*op, BinOp::Add);
+                        }
+                        _ => panic!("Expected BinaryOp for first element"),
+                    }
+                    // Second element should be 3 * 4
+                    match &elements[1] {
+                        Expression::BinaryOp { op, .. } => {
+                            assert_eq!(*op, BinOp::Mul);
+                        }
+                        _ => panic!("Expected BinaryOp for second element"),
+                    }
+                }
+                _ => panic!("Expected ListLiteral"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_simple_if() {
+        let ast = parse_src("let x = if true { 1 }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    assert!(matches!(
+                        **condition,
+                        Expression::BooleanLiteral { value: true, .. }
+                    ));
+                    match then_branch.as_ref() {
+                        Expression::Block {
+                            statements, value, ..
+                        } => {
+                            assert!(statements.is_empty());
+                            assert!(matches!(
+                                value.as_deref(),
+                                Some(Expression::IntLiteral { value: 1, .. })
+                            ));
+                        }
+                        _ => panic!("Expected Block in then branch"),
+                    }
+                    assert!(else_branch.is_none());
+                }
+                _ => panic!("Expected If expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_if_else() {
+        let ast = parse_src("let x = if true { 1 } else { 2 }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    assert!(matches!(
+                        **condition,
+                        Expression::BooleanLiteral { value: true, .. }
+                    ));
+                    match then_branch.as_ref() {
+                        Expression::Block { value, .. } => {
+                            assert!(matches!(
+                                value.as_deref(),
+                                Some(Expression::IntLiteral { value: 1, .. })
+                            ));
+                        }
+                        _ => panic!("Expected Block in then branch"),
+                    }
+                    match else_branch.as_deref() {
+                        Some(Expression::Block { value, .. }) => {
+                            assert!(matches!(
+                                value.as_deref(),
+                                Some(Expression::IntLiteral { value: 2, .. })
+                            ));
+                        }
+                        _ => panic!("Expected Block in else branch"),
+                    }
+                }
+                _ => panic!("Expected If expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_if_else_if_chain() {
+        let ast = parse_src("let x = if a { 1 } else if b { 2 } else { 3 }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::If {
+                    condition,
+                    else_branch,
+                    ..
+                } => {
+                    // First condition is `a`
+                    assert!(matches!(
+                        **condition,
+                        Expression::Identifier { ref name, .. } if name == "a"
+                    ));
+                    // else branch is a nested If
+                    match else_branch.as_deref() {
+                        Some(Expression::If {
+                            condition: inner_cond,
+                            else_branch: inner_else,
+                            ..
+                        }) => {
+                            assert!(matches!(
+                                **inner_cond,
+                                Expression::Identifier { ref name, .. } if name == "b"
+                            ));
+                            // inner else is a block with 3
+                            match inner_else.as_deref() {
+                                Some(Expression::Block { value, .. }) => {
+                                    assert!(matches!(
+                                        value.as_deref(),
+                                        Some(Expression::IntLiteral { value: 3, .. })
+                                    ));
+                                }
+                                _ => panic!("Expected Block in final else"),
+                            }
+                        }
+                        _ => panic!("Expected nested If in else branch"),
+                    }
+                }
+                _ => panic!("Expected If expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_if_with_statements_in_block() {
+        let ast = parse_src("let x = if true { let y = 1; y }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::If { then_branch, .. } => match then_branch.as_ref() {
+                    Expression::Block {
+                        statements, value, ..
+                    } => {
+                        assert_eq!(statements.len(), 1);
+                        assert!(matches!(&statements[0], Statement::Let { name, .. } if name == "y"));
+                        assert!(matches!(
+                            value.as_deref(),
+                            Some(Expression::Identifier { ref name, .. }) if name == "y"
+                        ));
+                    }
+                    _ => panic!("Expected Block in then branch"),
+                },
+                _ => panic!("Expected If expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_if_complex_condition() {
+        let ast = parse_src("let x = if a > 10 and b < 5 { 1 } else { 2 }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::If { condition, .. } => {
+                    // Condition should be: (a > 10) and (b < 5)
+                    match condition.as_ref() {
+                        Expression::BinaryOp { op, left, right, .. } => {
+                            assert_eq!(*op, BinOp::And);
+                            // left: a > 10
+                            match left.as_ref() {
+                                Expression::BinaryOp { op: left_op, .. } => {
+                                    assert_eq!(*left_op, BinOp::Great);
+                                }
+                                _ => panic!("Expected BinaryOp for left side of and"),
+                            }
+                            // right: b < 5
+                            match right.as_ref() {
+                                Expression::BinaryOp { op: right_op, .. } => {
+                                    assert_eq!(*right_op, BinOp::Less);
+                                }
+                                _ => panic!("Expected BinaryOp for right side of and"),
+                            }
+                        }
+                        _ => panic!("Expected BinaryOp for condition"),
+                    }
+                }
+                _ => panic!("Expected If expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_block_expression() {
+        let ast = parse_src("let x = { 1 }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Block {
+                    statements, value, ..
+                } => {
+                    assert!(statements.is_empty());
+                    assert!(matches!(
+                        value.as_deref(),
+                        Some(Expression::IntLiteral { value: 1, .. })
+                    ));
+                }
+                _ => panic!("Expected Block expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_block_with_statements() {
+        let ast = parse_src("let x = { let a = 1; let b = 2; a }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Block {
+                    statements, value, ..
+                } => {
+                    assert_eq!(statements.len(), 2);
+                    assert!(matches!(
+                        value.as_deref(),
+                        Some(Expression::Identifier { ref name, .. }) if name == "a"
+                    ));
+                }
+                _ => panic!("Expected Block expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_standalone_if() {
+        let ast = parse_src("if true { 1 }");
+        assert_eq!(ast.statements.len(), 1);
+        assert!(matches!(
+            &ast.statements[0],
+            Statement::Expression {
+                expression: Expression::If { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn test_if_in_sequence() {
+        let ast = parse_src("let x = 1; if x > 0 { 2 }");
+        assert_eq!(ast.statements.len(), 2);
+        assert!(matches!(&ast.statements[0], Statement::Let { .. }));
+        assert!(matches!(
+            &ast.statements[1],
+            Statement::Expression {
+                expression: Expression::If { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn test_standalone_block() {
+        let ast = parse_src("{ let x = 1; x }");
+        assert_eq!(ast.statements.len(), 1);
+        assert!(matches!(
+            &ast.statements[0],
+            Statement::Expression {
+                expression: Expression::Block { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn test_expression_statement_in_block() {
+        // Test that expression statements work inside blocks
+        let ast = parse_src("{ 1 + 2; 3 }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Expression {
+            expression: Expression::Block { statements, value, .. },
+        } = &ast.statements[0]
+        {
+            assert_eq!(statements.len(), 1);
+            assert!(matches!(
+                &statements[0],
+                Statement::Expression {
+                    expression: Expression::BinaryOp { op: BinOp::Add, .. }
+                }
+            ));
+            assert!(matches!(
+                value.as_deref(),
+                Some(Expression::IntLiteral { value: 3, .. })
+            ));
+        } else {
+            panic!("Expected Expression statement with Block");
+        }
     }
 }

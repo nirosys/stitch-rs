@@ -13,6 +13,9 @@ pub enum Statement {
         name: String,
         expression: Expression,
     },
+
+    /// Expression used as a statement (e.g., standalone if, function call)
+    Expression { expression: Expression },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +80,12 @@ pub enum Expression {
         span: SimpleSpan,
     },
 
+    /// List literal: [expr, expr, ...]
+    ListLiteral {
+        elements: Vec<Expression>,
+        span: SimpleSpan,
+    },
+
     /// Unary negation: -expr
     Negation {
         exp: Box<Expression>,
@@ -96,6 +105,22 @@ pub enum Expression {
         right: Box<Expression>,
         span: SimpleSpan,
     },
+
+    /// Block expression: { stmt; stmt; expr }
+    /// Evaluates to the final expression, or unit if empty
+    Block {
+        statements: Vec<Statement>,
+        value: Option<Box<Expression>>,
+        span: SimpleSpan,
+    },
+
+    /// If expression: if cond { ... } else { ... }
+    If {
+        condition: Box<Expression>,
+        then_branch: Box<Expression>,
+        else_branch: Option<Box<Expression>>,
+        span: SimpleSpan,
+    },
 }
 
 impl Expression {
@@ -106,9 +131,12 @@ impl Expression {
             Expression::StringLiteral { span, .. } => *span,
             Expression::IntLiteral { span, .. } => *span,
             Expression::BooleanLiteral { span, .. } => *span,
+            Expression::ListLiteral { span, .. } => *span,
             Expression::Negation { span, .. } => *span,
             Expression::Not { span, .. } => *span,
             Expression::BinaryOp { span, .. } => *span,
+            Expression::Block { span, .. } => *span,
+            Expression::If { span, .. } => *span,
         }
     }
 }
