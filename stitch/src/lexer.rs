@@ -21,6 +21,7 @@ pub enum Token {
     Or,
     Foreach,
     In,
+    Flow,
 
     // Operators
     Minus,
@@ -36,6 +37,7 @@ pub enum Token {
     GreatEq,
     Not,
     NotEq,
+    Arrow,
 
     // Delimiters
     LParen,
@@ -72,6 +74,7 @@ impl std::fmt::Display for Token {
             Token::Or => write!(f, "or"),
             Token::Foreach => write!(f, "foreach"),
             Token::In => write!(f, "in"),
+            Token::Flow => write!(f, "flow"),
             Token::Minus => write!(f, "-"),
             Token::Plus => write!(f, "+"),
             Token::Slash => write!(f, "/"),
@@ -85,6 +88,7 @@ impl std::fmt::Display for Token {
             Token::GreatEq => write!(f, ">="),
             Token::Not => write!(f, "!"),
             Token::NotEq => write!(f, "!="),
+            Token::Arrow => write!(f, "->"),
             Token::LParen => write!(f, "("),
             Token::RParen => write!(f, ")"),
             Token::LBrace => write!(f, "{{"),
@@ -138,6 +142,7 @@ pub fn lexer<'src>(
         "node" => Token::Node,
         "fn" => Token::Function,
         "mod" => Token::Modifier,
+        "flow" => Token::Flow,
         _ => Token::Identifier(s.to_string()),
     });
 
@@ -147,6 +152,7 @@ pub fn lexer<'src>(
         just("!=").to(Token::NotEq),
         just("<=").to(Token::LessEq),
         just(">=").to(Token::GreatEq),
+        just("->").to(Token::Arrow),
         just("=").to(Token::Assign),
         just("<").to(Token::Less),
         just(">").to(Token::Great),
@@ -315,6 +321,44 @@ mod tests {
                 Token::Str("foo".to_string()),
                 Token::Colon,
                 Token::Integer(10),
+                Token::RBrace,
+            ]
+        );
+    }
+
+    #[test]
+    fn tokenize_flow_keyword() {
+        assert_eq!(get_tokens("flow"), vec![Token::Flow]);
+    }
+
+    #[test]
+    fn tokenize_arrow() {
+        assert_eq!(get_tokens("->"), vec![Token::Arrow]);
+    }
+
+    #[test]
+    fn tokenize_arrow_vs_minus() {
+        // Ensure `a -> b` doesn't become `a - > b`
+        let tokens = get_tokens("a -> b");
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Identifier("a".to_string()),
+                Token::Arrow,
+                Token::Identifier("b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn tokenize_flow_definition() {
+        let tokens = get_tokens("flow main { }");
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Flow,
+                Token::Identifier("main".to_string()),
+                Token::LBrace,
                 Token::RBrace,
             ]
         );

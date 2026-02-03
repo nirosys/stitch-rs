@@ -22,19 +22,20 @@ More specific goals:
   - [ ] Function
   - [x] List
   - [ ] Node
+  - [x] List
+  - [x] Map
 - [ ] Functions
   - [ ] Definition Syntax
   - [ ] Function Expression / Lambdas
   - [ ] Function Calls
 - [ ] Node Implementation
   - [ ] Syntax Decided
+- [x] Flow Syntax
 - [ ] Control Flow
   - [x] `if` / `else`
   - [ ] `switch`
   - [ ] Pattern Matching
   - [ ] Foreach
-- [ ] Lists
-  - [ ] Syntax Decided
 - [ ] Metadata
 - [ ] Field Names
 - [ ] Internals
@@ -43,6 +44,48 @@ More specific goals:
 - [ ] Type System
 
 ### Syntax
+
+Stitch is primarily intended for defining flows. Flows configure the connections between nodes in order to build a
+Flow-based program using logic that is implemented by the nodes. The start of a stitch program begins by defining a flow:
+```
+flow main {
+   # Node configurations go here.
+}
+```
+In this case, the flow is named 'main', but flows can be named with any non-keyword identifier.
+
+A node can be used within a flow by instantiating it:
+```
+flow main {
+    let node0 = SomeNode{};
+}
+```
+The expression `SomeNode{}` creates an instance of the node type `SomeNode`, providing no configuration information. Some nodes
+will require configuration, and that configuration can be passed to the node at creation time via properties like this:
+```
+SomeNode { name = "Foo"; }
+```
+
+Each property can be referenced as an identifier, and assigned a value. These assignments are all that can be done within the node
+configuration.
+
+Once a node is created, the output and input of the node can be linked to other nodes' outputs and inputs using the arrow operator:
+```
+   let node0 = SomeNode{};
+   let node1 = SomeOtherNode{};
+
+   node0 -> node1; # Connect node0's output to node1's input.
+```
+
+Some nodes can have multiple outputs and/or multiple inputs. These can be referenced using a colon like so:
+```
+   let node0 = SomeNode{};
+   let node1 = SomeOtherNode{};
+
+   node0:Output2 -> node1:Input2;
+```
+
+Within the definition of a flow the only operations that can be used are creating nodes, and creating connections between them.
 
 #### Data Types
 Stitch supports a few basic data types:

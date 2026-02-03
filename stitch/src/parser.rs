@@ -4,7 +4,7 @@ use chumsky::input::Input;
 use chumsky::pratt::*;
 use chumsky::prelude::*;
 
-use crate::ast::{Ast, BinOp, Expression, Statement};
+use crate::ast::{Ast, BinOp, Connection, Expression, FlowDefinition, FlowStatement, NodeProperty, PortRef, Statement};
 use crate::lexer::Token;
 use crate::span::{SimpleSpan, Spanned};
 
@@ -88,12 +88,39 @@ where
                 }
             };
 
-            let ident = select! {
-                Token::Identifier(name) = e => Expression::Identifier {
-                    name: name.clone(),
+            // Node property: name = value ;
+            let node_property = select! { Token::Identifier(name) => name.clone() }
+                .then_ignore(just(Token::Assign))
+                .then(expr.clone())
+                .then_ignore(just(Token::Semicolon))
+                .map_with(|(name, value), e| NodeProperty {
+                    name,
+                    value,
                     span: e.span(),
-                }
-            };
+                });
+
+            // Node instantiation body: { prop = value; ... }
+            let node_inst_body = node_property
+                .repeated()
+                .collect::<Vec<_>>()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace));
+
+            // Identifier or node instantiation: Identifier or Identifier { ... }
+            let ident_or_node_inst = select! { Token::Identifier(name) = e => (name.clone(), e.span()) }
+                .then(node_inst_body.or_not())
+                .map_with(|((name, ident_span), properties), e| {
+                    match properties {
+                        Some(props) => Expression::NodeInstantiation {
+                            node_type: name,
+                            properties: props,
+                            span: e.span(),
+                        },
+                        None => Expression::Identifier {
+                            name,
+                            span: ident_span,
+                        },
+                    }
+                });
 
             let paren = expr
                 .clone()
@@ -127,7 +154,7 @@ where
                 });
 
             // Note: map_lit must come before block to try it first (maps start with { "string": )
-            choice((int_lit, str_lit, bool_lit, ident, list_lit, paren, if_expr, map_lit, block))
+            choice((int_lit, str_lit, bool_lit, ident_or_node_inst, list_lit, paren, if_expr, map_lit, block))
         };
 
         // Pratt parser with prefix, postfix, and infix operators
@@ -287,6 +314,83 @@ where
     })
 }
 
+/// Creates a parser for port references (node or node:port).
+fn port_ref_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, PortRef, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    select! { Token::Identifier(name) => name.clone() }
+        .then(
+            just(Token::Colon)
+                .ignore_then(select! { Token::Identifier(port) => port.clone() })
+                .or_not(),
+        )
+        .map_with(|(node, port), e| PortRef {
+            node,
+            port,
+            span: e.span(),
+        })
+}
+
+/// Creates a parser for connections (source -> target).
+fn connection_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Connection, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    port_ref_parser()
+        .then_ignore(just(Token::Arrow))
+        .then(port_ref_parser())
+        .map_with(|(source, target), e| Connection {
+            source,
+            target,
+            span: e.span(),
+        })
+}
+
+/// Creates a parser for flow statements (let or connection).
+fn flow_statement_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, FlowStatement, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    let let_stmt = just(Token::Let)
+        .ignore_then(select! { Token::Identifier(name) => name.clone() })
+        .then_ignore(just(Token::Assign))
+        .then(expr_parser())
+        .then_ignore(just(Token::Semicolon).or_not())
+        .map(|(name, expression)| FlowStatement::Let { name, expression });
+
+    let connection = connection_parser()
+        .then_ignore(just(Token::Semicolon).or_not())
+        .map(FlowStatement::Connection);
+
+    // Try let_stmt first, then connection
+    choice((let_stmt, connection))
+}
+
+/// Creates a parser for flow definitions.
+fn flow_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, FlowDefinition, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    just(Token::Flow)
+        .ignore_then(select! { Token::Identifier(name) => name.clone() })
+        .then(
+            flow_statement_parser()
+                .repeated()
+                .collect::<Vec<_>>()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace)),
+        )
+        .map_with(|(name, body), e| FlowDefinition {
+            name,
+            body,
+            span: e.span(),
+        })
+}
+
 /// Creates a parser for statements.
 fn statement_parser<'tokens, 'src: 'tokens, I>(
 ) -> impl Parser<'tokens, I, Statement, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
@@ -300,12 +404,14 @@ where
         .then_ignore(just(Token::Semicolon).or_not())
         .map(|(name, expression)| Statement::Let { name, expression });
 
+    let flow_stmt = flow_parser().map(Statement::Flow);
+
     let expr_stmt = expr_parser()
         .then_ignore(just(Token::Semicolon).or_not())
         .map(|expression| Statement::Expression { expression });
 
-    // Try let_stmt first, then fall back to expr_stmt
-    choice((let_stmt, expr_stmt))
+    // Try let_stmt first, then flow, then fall back to expr_stmt
+    choice((let_stmt, flow_stmt, expr_stmt))
 }
 
 /// Creates a parser for a complete program.
@@ -1263,5 +1369,219 @@ mod tests {
         } else {
             panic!("Expected Let statement");
         }
+    }
+
+    // Node instantiation tests
+
+    #[test]
+    fn test_empty_node_instantiation() {
+        let ast = parse_src("let x = Node{}");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::NodeInstantiation { node_type, properties, .. } => {
+                    assert_eq!(node_type, "Node");
+                    assert!(properties.is_empty());
+                }
+                _ => panic!("Expected NodeInstantiation, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_node_instantiation_with_property() {
+        let ast = parse_src(r#"let x = Reader { file = "data.txt"; }"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::NodeInstantiation { node_type, properties, .. } => {
+                    assert_eq!(node_type, "Reader");
+                    assert_eq!(properties.len(), 1);
+                    assert_eq!(properties[0].name, "file");
+                    assert!(matches!(
+                        &properties[0].value,
+                        Expression::StringLiteral { ref value, .. } if value == "data.txt"
+                    ));
+                }
+                _ => panic!("Expected NodeInstantiation, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_node_instantiation_multiple_properties() {
+        let ast = parse_src(r#"let x = Config { host = "localhost"; port = 8080; }"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::NodeInstantiation { node_type, properties, .. } => {
+                    assert_eq!(node_type, "Config");
+                    assert_eq!(properties.len(), 2);
+                    assert_eq!(properties[0].name, "host");
+                    assert_eq!(properties[1].name, "port");
+                }
+                _ => panic!("Expected NodeInstantiation, got {:?}", expression),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_node_vs_identifier() {
+        // Without braces, should be an identifier
+        let ast = parse_src("let x = Node");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            assert!(matches!(
+                expression,
+                Expression::Identifier { ref name, .. } if name == "Node"
+            ));
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_node_vs_map() {
+        // Map literal uses string keys with colon
+        let ast = parse_src(r#"let x = {"key": 1}"#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            assert!(matches!(expression, Expression::MapLiteral { .. }));
+        } else {
+            panic!("Expected Let statement");
+        }
+
+        // Node instantiation uses identifier with = and ;
+        let ast = parse_src("let x = Node { key = 1; }");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            assert!(matches!(expression, Expression::NodeInstantiation { .. }));
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    // Flow definition tests
+
+    #[test]
+    fn test_empty_flow() {
+        let ast = parse_src("flow main {}");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Flow(flow) = &ast.statements[0] {
+            assert_eq!(flow.name, "main");
+            assert!(flow.body.is_empty());
+        } else {
+            panic!("Expected Flow statement, got {:?}", ast.statements[0]);
+        }
+    }
+
+    #[test]
+    fn test_flow_with_let() {
+        let ast = parse_src(r#"flow main { let reader = Reader{}; }"#);
+        if let Statement::Flow(flow) = &ast.statements[0] {
+            assert_eq!(flow.name, "main");
+            assert_eq!(flow.body.len(), 1);
+            match &flow.body[0] {
+                FlowStatement::Let { name, expression } => {
+                    assert_eq!(name, "reader");
+                    assert!(matches!(expression, Expression::NodeInstantiation { .. }));
+                }
+                _ => panic!("Expected Let in flow body"),
+            }
+        } else {
+            panic!("Expected Flow statement");
+        }
+    }
+
+    #[test]
+    fn test_flow_with_simple_connection() {
+        let ast = parse_src("flow main { a -> b }");
+        if let Statement::Flow(flow) = &ast.statements[0] {
+            assert_eq!(flow.body.len(), 1);
+            match &flow.body[0] {
+                FlowStatement::Connection(conn) => {
+                    assert_eq!(conn.source.node, "a");
+                    assert!(conn.source.port.is_none());
+                    assert_eq!(conn.target.node, "b");
+                    assert!(conn.target.port.is_none());
+                }
+                _ => panic!("Expected Connection in flow body"),
+            }
+        } else {
+            panic!("Expected Flow statement");
+        }
+    }
+
+    #[test]
+    fn test_flow_with_port_connection() {
+        let ast = parse_src("flow main { reader:Out -> writer:In }");
+        if let Statement::Flow(flow) = &ast.statements[0] {
+            assert_eq!(flow.body.len(), 1);
+            match &flow.body[0] {
+                FlowStatement::Connection(conn) => {
+                    assert_eq!(conn.source.node, "reader");
+                    assert_eq!(conn.source.port.as_deref(), Some("Out"));
+                    assert_eq!(conn.target.node, "writer");
+                    assert_eq!(conn.target.port.as_deref(), Some("In"));
+                }
+                _ => panic!("Expected Connection in flow body"),
+            }
+        } else {
+            panic!("Expected Flow statement");
+        }
+    }
+
+    #[test]
+    fn test_flow_complex() {
+        let ast = parse_src(r#"
+            flow main {
+                let reader = Reader { file = "input.txt"; };
+                let writer = Writer { file = "output.txt"; };
+                reader:Out -> writer:In;
+            }
+        "#);
+        if let Statement::Flow(flow) = &ast.statements[0] {
+            assert_eq!(flow.name, "main");
+            assert_eq!(flow.body.len(), 3);
+
+            // First: let reader = ...
+            match &flow.body[0] {
+                FlowStatement::Let { name, .. } => assert_eq!(name, "reader"),
+                _ => panic!("Expected Let for reader"),
+            }
+
+            // Second: let writer = ...
+            match &flow.body[1] {
+                FlowStatement::Let { name, .. } => assert_eq!(name, "writer"),
+                _ => panic!("Expected Let for writer"),
+            }
+
+            // Third: connection
+            match &flow.body[2] {
+                FlowStatement::Connection(conn) => {
+                    assert_eq!(conn.source.node, "reader");
+                    assert_eq!(conn.target.node, "writer");
+                }
+                _ => panic!("Expected Connection"),
+            }
+        } else {
+            panic!("Expected Flow statement");
+        }
+    }
+
+    #[test]
+    fn test_multiple_flows() {
+        let ast = parse_src("flow a {} flow b {}");
+        assert_eq!(ast.statements.len(), 2);
+        assert!(matches!(&ast.statements[0], Statement::Flow(f) if f.name == "a"));
+        assert!(matches!(&ast.statements[1], Statement::Flow(f) if f.name == "b"));
+    }
+
+    #[test]
+    fn test_flow_mixed_with_statements() {
+        let ast = parse_src("let x = 1; flow main {}");
+        assert_eq!(ast.statements.len(), 2);
+        assert!(matches!(&ast.statements[0], Statement::Let { .. }));
+        assert!(matches!(&ast.statements[1], Statement::Flow(_)));
     }
 }

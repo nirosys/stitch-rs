@@ -2,6 +2,45 @@
 
 use crate::span::SimpleSpan;
 
+/// A port reference: node or node:port
+#[derive(Debug, PartialEq, Clone)]
+pub struct PortRef {
+    pub node: String,
+    pub port: Option<String>,
+    pub span: SimpleSpan,
+}
+
+/// A connection: source -> target
+#[derive(Debug, PartialEq)]
+pub struct Connection {
+    pub source: PortRef,
+    pub target: PortRef,
+    pub span: SimpleSpan,
+}
+
+/// A property in node instantiation: name = value
+#[derive(Debug, PartialEq)]
+pub struct NodeProperty {
+    pub name: String,
+    pub value: Expression,
+    pub span: SimpleSpan,
+}
+
+/// Statements within a flow body
+#[derive(Debug, PartialEq)]
+pub enum FlowStatement {
+    Let { name: String, expression: Expression },
+    Connection(Connection),
+}
+
+/// A flow definition
+#[derive(Debug, PartialEq)]
+pub struct FlowDefinition {
+    pub name: String,
+    pub body: Vec<FlowStatement>,
+    pub span: SimpleSpan,
+}
+
 #[derive(Default, Debug)]
 pub struct Ast {
     pub statements: Vec<Statement>,
@@ -16,6 +55,9 @@ pub enum Statement {
 
     /// Expression used as a statement (e.g., standalone if, function call)
     Expression { expression: Expression },
+
+    /// Flow definition
+    Flow(FlowDefinition),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +176,13 @@ pub enum Expression {
         index: Box<Expression>,
         span: SimpleSpan,
     },
+
+    /// Node instantiation: NodeType{} or NodeType { prop = value; ... }
+    NodeInstantiation {
+        node_type: String,
+        properties: Vec<NodeProperty>,
+        span: SimpleSpan,
+    },
 }
 
 impl Expression {
@@ -152,6 +201,7 @@ impl Expression {
             Expression::If { span, .. } => *span,
             Expression::MapLiteral { span, .. } => *span,
             Expression::Index { span, .. } => *span,
+            Expression::NodeInstantiation { span, .. } => *span,
         }
     }
 }
