@@ -114,7 +114,6 @@ pub fn lexer<'src>(
     // String literals with escape sequences
     let escape = just('\\').ignore_then(
         just('\\')
-            .or(just('/'))
             .or(just('"'))
             .or(just('n').to('\n'))
             .or(just('r').to('\r'))
