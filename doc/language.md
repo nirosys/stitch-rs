@@ -21,12 +21,12 @@ More specific goals:
   - [x] String
   - [ ] Function
   - [x] List
-  - [ ] Node
+  - [x] Node
   - [x] List
   - [x] Map
-- [ ] Functions
-  - [ ] Function Expression / Lambdas
-  - [ ] Function Calls
+- [x] Functions
+  - [x] Function Expression / Lambdas
+  - [x] Function Calls
 - [x] Node Implementation
 - [x] Flow Syntax
 - [ ] Control Flow
@@ -99,6 +99,38 @@ node foo(input: String) -> (output: String) {
        output = "not foo"
     }
 }
+```
+
+#### Functions
+Like most modern languages stitch supports lambda functions, as well as traditional declared functions.
+A traditional function declaration looks like this:
+```
+fn foo(arg0: String, arg1: i32) -> (out1: String, out2: i32) {
+    if arg0 == "Foo" {
+       out2 = arg1
+    } else {
+       out2 = 0
+    }
+    out1 = arg0
+}
+```
+Lambda expressions follow a more simplified syntax:
+```
+node foo(i: String) -> (out: String) {
+   let f = fn(a: String): a + "-foo";
+   out = f(i)
+}
+```
+Lambda expressions can take a single expression as the function body. A more complex function would require
+a full function definition but can be done similarly:
+```
+node foo(i: String) -> (out: String) {
+   let f = fn(a: String) -> (b: String) {
+      b = a + "-foo"
+   };
+   out = f(i)
+}
+
 ```
 
 

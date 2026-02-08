@@ -66,6 +66,23 @@ pub struct NodeDefinition {
     pub span: SimpleSpan,
 }
 
+/// Function body: either a single expression or a block of statements
+#[derive(Debug, PartialEq, Clone)]
+pub enum FunctionBody {
+    Expression(Box<Expression>),
+    Block(Vec<Statement>),
+}
+
+/// A function definition
+#[derive(Debug, PartialEq, Clone)]
+pub struct FunctionDefinition {
+    pub name: String,
+    pub parameters: Vec<TypedParameter>,
+    pub return_types: Vec<TypedParameter>,
+    pub body: FunctionBody,
+    pub span: SimpleSpan,
+}
+
 #[derive(Default, Debug)]
 pub struct Ast {
     pub statements: Vec<Statement>,
@@ -86,6 +103,9 @@ pub enum Statement {
 
     /// Node definition
     Node(NodeDefinition),
+
+    /// Function definition
+    Function(FunctionDefinition),
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -215,6 +235,21 @@ pub enum Expression {
         properties: Vec<NodeProperty>,
         span: SimpleSpan,
     },
+
+    /// Lambda expression: fn(params): expr or fn(params) -> (returns) { body }
+    Lambda {
+        parameters: Vec<TypedParameter>,
+        return_types: Vec<TypedParameter>,
+        body: FunctionBody,
+        span: SimpleSpan,
+    },
+
+    /// Function call: func(arg1, arg2, ...)
+    Call {
+        function: Box<Expression>,
+        arguments: Vec<Expression>,
+        span: SimpleSpan,
+    },
 }
 
 impl Expression {
@@ -234,6 +269,8 @@ impl Expression {
             Expression::MapLiteral { span, .. } => *span,
             Expression::Index { span, .. } => *span,
             Expression::NodeInstantiation { span, .. } => *span,
+            Expression::Lambda { span, .. } => *span,
+            Expression::Call { span, .. } => *span,
         }
     }
 }

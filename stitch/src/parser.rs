@@ -4,7 +4,7 @@ use chumsky::input::Input;
 use chumsky::pratt::*;
 use chumsky::prelude::*;
 
-use crate::ast::{Ast, BinOp, Connection, Expression, FlowDefinition, FlowStatement, NodeDefinition, NodeProperty, PortRef, Statement, TypeAnnotation, TypedParameter};
+use crate::ast::{Ast, BinOp, Connection, Expression, FlowDefinition, FlowStatement, FunctionBody, FunctionDefinition, NodeDefinition, NodeProperty, PortRef, Statement, TypeAnnotation, TypedParameter};
 use crate::lexer::Token;
 use crate::span::{SimpleSpan, Spanned};
 
@@ -153,8 +153,55 @@ where
                     span: e.span(),
                 });
 
+            // Lambda expression: fn(params): expr or fn(params) -> (returns) { body }
+            let lambda = just(Token::Function)
+                .ignore_then(parameter_list_parser())
+                .then(
+                    // Optional return types: -> (param1: Type, ...)
+                    just(Token::Arrow)
+                        .ignore_then(parameter_list_parser())
+                        .or_not()
+                )
+                .then(
+                    // Body can be either: : expr or { statements }
+                    choice((
+                        // Simple lambda: fn(x): expr
+                        just(Token::Colon)
+                            .ignore_then(expr.clone())
+                            .map(|e| FunctionBody::Expression(Box::new(e))),
+                        // Block lambda: fn(x) { ... }
+                        // We need to parse statements inside the block
+                        just(Token::LBrace)
+                            .ignore_then({
+                                let let_stmt = just(Token::Let)
+                                    .ignore_then(select! { Token::Identifier(name) => name.clone() })
+                                    .then_ignore(just(Token::Assign))
+                                    .then(expr.clone())
+                                    .then_ignore(just(Token::Semicolon).or_not())
+                                    .map(|(name, expression)| Statement::Let { name, expression });
+
+                                let expr_stmt = expr
+                                    .clone()
+                                    .then_ignore(just(Token::Semicolon))
+                                    .map(|expression| Statement::Expression { expression });
+
+                                choice((let_stmt, expr_stmt))
+                                    .repeated()
+                                    .collect::<Vec<_>>()
+                            })
+                            .then_ignore(just(Token::RBrace))
+                            .map(|stmts| FunctionBody::Block(stmts)),
+                    ))
+                )
+                .map_with(|((parameters, return_types), body), e| Expression::Lambda {
+                    parameters,
+                    return_types: return_types.unwrap_or_default(),
+                    body,
+                    span: e.span(),
+                });
+
             // Note: map_lit must come before block to try it first (maps start with { "string": )
-            choice((int_lit, str_lit, bool_lit, ident_or_node_inst, list_lit, paren, if_expr, map_lit, block))
+            choice((int_lit, str_lit, bool_lit, ident_or_node_inst, list_lit, paren, if_expr, lambda, map_lit, block))
         };
 
         // Pratt parser with prefix, postfix, and infix operators
@@ -169,6 +216,24 @@ where
                     Expression::Index {
                         object: Box::new(object),
                         index: Box::new(index),
+                        span,
+                    }
+                },
+            ),
+            // Postfix function call (same precedence as index)
+            postfix(
+                6,
+                expr.clone()
+                    .separated_by(just(Token::Comma))
+                    .allow_trailing()
+                    .collect::<Vec<_>>()
+                    .delimited_by(just(Token::LParen), just(Token::RParen))
+                    .map_with(|args, e| (args, e.span())),
+                |function: Expression, (arguments, args_span): (Vec<Expression>, SimpleSpan), _| {
+                    let span = SimpleSpan::from(function.span().start..args_span.end);
+                    Expression::Call {
+                        function: Box::new(function),
+                        arguments,
                         span,
                     }
                 },
@@ -469,6 +534,7 @@ where
             )
             .then(
                 stmt
+                    .clone()
                     .repeated()
                     .collect::<Vec<_>>()
                     .delimited_by(just(Token::LBrace), just(Token::RBrace))
@@ -482,12 +548,36 @@ where
             })
             .map(Statement::Node);
 
+        let function_stmt = just(Token::Function)
+            .ignore_then(select! { Token::Identifier(name) => name.clone() })
+            .then(parameter_list_parser())
+            .then(
+                just(Token::Arrow)
+                    .ignore_then(parameter_list_parser())
+                    .or_not()
+            )
+            .then(
+                stmt
+                    .clone()
+                    .repeated()
+                    .collect::<Vec<_>>()
+                    .delimited_by(just(Token::LBrace), just(Token::RBrace))
+            )
+            .map_with(|(((name, parameters), return_types), body), e| FunctionDefinition {
+                name,
+                parameters,
+                return_types: return_types.unwrap_or_default(),
+                body: FunctionBody::Block(body),
+                span: e.span(),
+            })
+            .map(Statement::Function);
+
         let expr_stmt = expr_parser()
             .then_ignore(just(Token::Semicolon).or_not())
             .map(|expression| Statement::Expression { expression });
 
-        // Try let_stmt first, then flow, then node, then fall back to expr_stmt
-        choice((let_stmt, flow_stmt, node_stmt, expr_stmt))
+        // Try let_stmt first, then flow, then node, then function, then fall back to expr_stmt
+        choice((let_stmt, flow_stmt, node_stmt, function_stmt, expr_stmt))
     })
 }
 
@@ -1901,6 +1991,517 @@ mod tests {
             assert_eq!(node.outputs[0].type_annotation.name, "ResultType");
         } else {
             panic!("Expected Node statement");
+        }
+    }
+
+    // Function Call Tests
+
+    #[test]
+    fn test_simple_function_call() {
+        let ast = parse_src("let x = f(y)");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Call { function, arguments, .. } = expression {
+                if let Expression::Identifier { name, .. } = &**function {
+                    assert_eq!(name, "f");
+                } else {
+                    panic!("Expected identifier");
+                }
+                assert_eq!(arguments.len(), 1);
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_function_call_no_args() {
+        let ast = parse_src("let x = f()");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Call { function, arguments, .. } = expression {
+                if let Expression::Identifier { name, .. } = &**function {
+                    assert_eq!(name, "f");
+                } else {
+                    panic!("Expected identifier");
+                }
+                assert_eq!(arguments.len(), 0);
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_function_call_multiple_args() {
+        let ast = parse_src("let x = add(1, 2)");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Call { arguments, .. } = expression {
+                assert_eq!(arguments.len(), 2);
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_function_call_trailing_comma() {
+        let ast = parse_src("let x = f(1, 2,)");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Call { arguments, .. } = expression {
+                assert_eq!(arguments.len(), 2);
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_nested_function_calls() {
+        let ast = parse_src("let x = f(g(y))");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Call { function, arguments, .. } = expression {
+                if let Expression::Identifier { name, .. } = &**function {
+                    assert_eq!(name, "f");
+                }
+                assert_eq!(arguments.len(), 1);
+                // The argument should be another call
+                if let Expression::Call { function: inner_fn, .. } = &arguments[0] {
+                    if let Expression::Identifier { name, .. } = &**inner_fn {
+                        assert_eq!(name, "g");
+                    } else {
+                        panic!("Expected identifier for inner call");
+                    }
+                } else {
+                    panic!("Expected inner call");
+                }
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_chained_function_calls() {
+        // Currying: f(x)(y)
+        let ast = parse_src("let x = f(1)(2)");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Call { function, arguments, .. } = expression {
+                // Outer call's argument should be 2
+                assert_eq!(arguments.len(), 1);
+                if let Expression::IntLiteral { value, .. } = &arguments[0] {
+                    assert_eq!(*value, 2);
+                }
+                // function should be another call
+                if let Expression::Call { arguments: inner_args, .. } = &**function {
+                    assert_eq!(inner_args.len(), 1);
+                    if let Expression::IntLiteral { value, .. } = &inner_args[0] {
+                        assert_eq!(*value, 1);
+                    }
+                } else {
+                    panic!("Expected inner call");
+                }
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_function_call_then_index() {
+        // f(x)[0]
+        let ast = parse_src("let x = f(1)[0]");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Index { object, index, .. } = expression {
+                // object should be a call
+                if let Expression::Call { .. } = &**object {
+                    // Good!
+                } else {
+                    panic!("Expected Call expression as index object");
+                }
+                // index should be 0
+                if let Expression::IntLiteral { value, .. } = &**index {
+                    assert_eq!(*value, 0);
+                }
+            } else {
+                panic!("Expected Index expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_index_then_function_call() {
+        // arr[0](x)
+        let ast = parse_src("let x = arr[0](1)");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Call { function, arguments, .. } = expression {
+                // function should be an index
+                if let Expression::Index { object, index, .. } = &**function {
+                    if let Expression::Identifier { name, .. } = &**object {
+                        assert_eq!(name, "arr");
+                    }
+                    if let Expression::IntLiteral { value, .. } = &**index {
+                        assert_eq!(*value, 0);
+                    }
+                } else {
+                    panic!("Expected Index expression as call function");
+                }
+                assert_eq!(arguments.len(), 1);
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    // Lambda Expression Tests
+
+    #[test]
+    fn test_simple_lambda() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("let f = fn(x: i32): x + 1");
+        if let Statement::Let { name, expression } = &ast.statements[0] {
+            assert_eq!(name, "f");
+            if let Expression::Lambda { parameters, return_types, body, .. } = expression {
+                assert_eq!(parameters.len(), 1);
+                assert_eq!(parameters[0].name, "x");
+                assert_eq!(parameters[0].type_annotation.name, "i32");
+                assert_eq!(return_types.len(), 0);
+                if let FunctionBody::Expression(expr) = body {
+                    if let Expression::BinaryOp { op, .. } = &**expr {
+                        assert_eq!(*op, BinOp::Add);
+                    } else {
+                        panic!("Expected BinaryOp");
+                    }
+                } else {
+                    panic!("Expected Expression body");
+                }
+            } else {
+                panic!("Expected Lambda expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_lambda_string_operation() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src(r#"let f = fn(a: String): a + "-foo""#);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Lambda { parameters, body, .. } = expression {
+                assert_eq!(parameters.len(), 1);
+                assert_eq!(parameters[0].name, "a");
+                assert_eq!(parameters[0].type_annotation.name, "String");
+                if let FunctionBody::Expression(expr) = body {
+                    if let Expression::BinaryOp { op, .. } = &**expr {
+                        assert_eq!(*op, BinOp::Add);
+                    }
+                }
+            } else {
+                panic!("Expected Lambda expression");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lambda_multiple_params() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("let f = fn(a: i32, b: i32): a + b");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Lambda { parameters, body, .. } = expression {
+                assert_eq!(parameters.len(), 2);
+                assert_eq!(parameters[0].name, "a");
+                assert_eq!(parameters[1].name, "b");
+                if let FunctionBody::Expression(_) = body {
+                    // Good
+                } else {
+                    panic!("Expected Expression body");
+                }
+            } else {
+                panic!("Expected Lambda expression");
+            }
+        }
+    }
+
+    #[test]
+    fn test_block_lambda() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("let f = fn(x: i32) -> (y: i32) { y = x + 1; }");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Lambda { parameters, return_types, body, .. } = expression {
+                assert_eq!(parameters.len(), 1);
+                assert_eq!(parameters[0].name, "x");
+                assert_eq!(return_types.len(), 1);
+                assert_eq!(return_types[0].name, "y");
+                assert_eq!(return_types[0].type_annotation.name, "i32");
+                if let FunctionBody::Block(stmts) = body {
+                    assert_eq!(stmts.len(), 1);
+                } else {
+                    panic!("Expected Block body");
+                }
+            } else {
+                panic!("Expected Lambda expression");
+            }
+        }
+    }
+
+    #[test]
+    fn test_block_lambda_no_return_type() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("let f = fn(x: i32) { y = x + 1; }");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Lambda { parameters, return_types, body, .. } = expression {
+                assert_eq!(parameters.len(), 1);
+                assert_eq!(return_types.len(), 0);
+                if let FunctionBody::Block(stmts) = body {
+                    assert_eq!(stmts.len(), 1);
+                } else {
+                    panic!("Expected Block body");
+                }
+            } else {
+                panic!("Expected Lambda expression");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lambda_assigned_and_called() {
+        // From language spec line 121: let f = fn(x: i32): x + 1; let y = f(5)
+        let ast = parse_src("let f = fn(x: i32): x + 1; let y = f(5);");
+        assert_eq!(ast.statements.len(), 2);
+        // First statement should be lambda
+        if let Statement::Let { name, expression } = &ast.statements[0] {
+            assert_eq!(name, "f");
+            if let Expression::Lambda { .. } = expression {
+                // Good
+            } else {
+                panic!("Expected Lambda in first statement");
+            }
+        }
+        // Second statement should be function call
+        if let Statement::Let { name, expression } = &ast.statements[1] {
+            assert_eq!(name, "y");
+            if let Expression::Call { .. } = expression {
+                // Good
+            } else {
+                panic!("Expected Call in second statement");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lambda_complex_expression() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("let f = fn(a: i32, b: i32): a * 2 + b");
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            if let Expression::Lambda { parameters, body, .. } = expression {
+                assert_eq!(parameters.len(), 2);
+                if let FunctionBody::Expression(expr) = body {
+                    // Should be an addition at the top level
+                    if let Expression::BinaryOp { op: BinOp::Add, .. } = &**expr {
+                        // Good
+                    } else {
+                        panic!("Expected Add at top level");
+                    }
+                } else {
+                    panic!("Expected Expression body");
+                }
+            } else {
+                panic!("Expected Lambda expression");
+            }
+        }
+    }
+
+    // Function Definition Tests
+
+    #[test]
+    fn test_empty_function() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("fn foo() {}");
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.name, "foo");
+            assert_eq!(func.parameters.len(), 0);
+            assert_eq!(func.return_types.len(), 0);
+            if let FunctionBody::Block(stmts) = &func.body {
+                assert_eq!(stmts.len(), 0);
+            } else {
+                panic!("Expected Block body");
+            }
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_with_single_param() {
+        let ast = parse_src("fn increment(x: i32) {}");
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.name, "increment");
+            assert_eq!(func.parameters.len(), 1);
+            assert_eq!(func.parameters[0].name, "x");
+            assert_eq!(func.parameters[0].type_annotation.name, "i32");
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_with_multiple_params() {
+        let ast = parse_src("fn add(a: i32, b: i32) {}");
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.name, "add");
+            assert_eq!(func.parameters.len(), 2);
+            assert_eq!(func.parameters[0].name, "a");
+            assert_eq!(func.parameters[1].name, "b");
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_with_return_type() {
+        let ast = parse_src("fn foo() -> (result: i32) {}");
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.return_types.len(), 1);
+            assert_eq!(func.return_types[0].name, "result");
+            assert_eq!(func.return_types[0].type_annotation.name, "i32");
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_with_multiple_return_types() {
+        let ast = parse_src("fn divmod(a: i32, b: i32) -> (q: i32, r: i32) {}");
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.name, "divmod");
+            assert_eq!(func.parameters.len(), 2);
+            assert_eq!(func.return_types.len(), 2);
+            assert_eq!(func.return_types[0].name, "q");
+            assert_eq!(func.return_types[0].type_annotation.name, "i32");
+            assert_eq!(func.return_types[1].name, "r");
+            assert_eq!(func.return_types[1].type_annotation.name, "i32");
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_with_body() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("fn add(a: i32, b: i32) -> (result: i32) { result = a + b; }");
+        if let Statement::Function(func) = &ast.statements[0] {
+            if let FunctionBody::Block(stmts) = &func.body {
+                assert_eq!(stmts.len(), 1);
+                // First statement should be an expression (assignment)
+                if let Statement::Expression { expression } = &stmts[0] {
+                    if let Expression::BinaryOp { op: BinOp::Assign, .. } = expression {
+                        // Good
+                    } else {
+                        panic!("Expected assignment");
+                    }
+                } else {
+                    panic!("Expected Expression statement");
+                }
+            } else {
+                panic!("Expected Block body");
+            }
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_spec_example() {
+        // From doc/language.md lines 108-115
+        // Note: foreach not implemented yet, so simplified version
+        use crate::ast::FunctionBody;
+        let ast = parse_src(r#"
+fn calculateSum(numbers: List) -> (sum: i32) {
+    sum = 0;
+    sum = sum + 1;
+}
+"#);
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.name, "calculateSum");
+            assert_eq!(func.parameters.len(), 1);
+            assert_eq!(func.parameters[0].name, "numbers");
+            assert_eq!(func.return_types.len(), 1);
+            assert_eq!(func.return_types[0].name, "sum");
+            if let FunctionBody::Block(stmts) = &func.body {
+                // Should have 2 assignment statements
+                assert_eq!(stmts.len(), 2);
+            }
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_with_let_statements() {
+        use crate::ast::FunctionBody;
+        let ast = parse_src("fn foo(x: i32) { let y = x + 1; }");
+        if let Statement::Function(func) = &ast.statements[0] {
+            if let FunctionBody::Block(stmts) = &func.body {
+                assert_eq!(stmts.len(), 1);
+                if let Statement::Let { name, .. } = &stmts[0] {
+                    assert_eq!(name, "y");
+                } else {
+                    panic!("Expected Let statement");
+                }
+            }
+        } else {
+            panic!("Expected Function statement");
+        }
+    }
+
+    #[test]
+    fn test_function_definition_and_call() {
+        let ast = parse_src("fn add(a: i32, b: i32) -> (result: i32) { result = a + b; } let x = add(1, 2);");
+        assert_eq!(ast.statements.len(), 2);
+        // First should be function definition
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.name, "add");
+        } else {
+            panic!("Expected Function statement");
+        }
+        // Second should be let with call
+        if let Statement::Let { expression, .. } = &ast.statements[1] {
+            if let Expression::Call { function, arguments, .. } = expression {
+                if let Expression::Identifier { name, .. } = &**function {
+                    assert_eq!(name, "add");
+                }
+                assert_eq!(arguments.len(), 2);
+            } else {
+                panic!("Expected Call expression");
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_function_trailing_comma() {
+        let ast = parse_src("fn add(a: i32, b: i32,) -> (result: i32,) {}");
+        if let Statement::Function(func) = &ast.statements[0] {
+            assert_eq!(func.parameters.len(), 2);
+            assert_eq!(func.return_types.len(), 1);
+        } else {
+            panic!("Expected Function statement");
         }
     }
 }
