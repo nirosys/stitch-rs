@@ -1,7 +1,11 @@
+mod input;
+
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use stitch::ast::Ast;
 use stitch::parse;
+
+use input::{check_input_completeness, InputState};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -23,25 +27,34 @@ fn run_repl() -> rustyline::Result<()> {
     let mut rl = DefaultEditor::new()?;
     let mut program = String::new();
     let mut current_ast: Option<Ast> = None;
+    let mut input_buffer = String::new();
 
     println!("Stitch REPL v{}", VERSION);
     println!("Type :help for commands, :quit to exit\n");
 
     loop {
-        match rl.readline(">>> ") {
-            Ok(line) => {
-                let line = line.trim();
+        let prompt = if input_buffer.is_empty() {
+            ">>> "
+        } else {
+            "... "
+        };
 
-                // Skip empty lines
-                if line.is_empty() {
+        match rl.readline(prompt) {
+            Ok(line) => {
+                // Skip empty lines only when input_buffer is empty
+                if line.trim().is_empty() && input_buffer.is_empty() {
                     continue;
                 }
 
-                let _ = rl.add_history_entry(line);
+                // Block special commands when in multi-line input
+                if line.trim().starts_with(':') && !input_buffer.is_empty() {
+                    println!("Cannot run commands while in multi-line input. Press Ctrl-C to cancel.");
+                    continue;
+                }
 
-                // Handle special commands
-                if line.starts_with(':') {
-                    match handle_command(line, &program, &current_ast) {
+                // Handle special commands (only when buffer is empty)
+                if line.trim().starts_with(':') {
+                    match handle_command(line.trim(), &program, &current_ast, &mut input_buffer) {
                         CommandResult::Quit => break,
                         CommandResult::Clear => {
                             program.clear();
@@ -53,28 +66,49 @@ fn run_repl() -> rustyline::Result<()> {
                     continue;
                 }
 
-                // Try parsing with the new line added
-                let candidate = if program.is_empty() {
-                    format!("{}\n", line)
+                // Add line to input buffer
+                if input_buffer.is_empty() {
+                    input_buffer.push_str(line.trim());
                 } else {
-                    format!("{}{}\n", program, line)
-                };
+                    input_buffer.push('\n');
+                    input_buffer.push_str(line.trim());
+                }
 
-                match parse(&candidate, "<repl>") {
-                    Ok(ast) => {
-                        // Success: commit the new line to the program
-                        program = candidate;
-                        current_ast = Some(ast);
+                // Check if input is complete
+                match check_input_completeness(&input_buffer) {
+                    InputState::Incomplete => {
+                        // Need more input - continue to next iteration
+                        continue;
                     }
-                    Err(()) => {
-                        // Error already reported by parse()
-                        // Discard the invalid line, program unchanged
+                    InputState::Complete => {
+                        // Try parsing the complete input
+                        let candidate = if program.is_empty() {
+                            format!("{}\n", input_buffer)
+                        } else {
+                            format!("{}{}\n", program, input_buffer)
+                        };
+
+                        match parse(&candidate, "<repl>") {
+                            Ok(ast) => {
+                                // Success: add to history, commit to program, clear buffer
+                                let _ = rl.add_history_entry(&input_buffer);
+                                program = candidate;
+                                current_ast = Some(ast);
+                                input_buffer.clear();
+                            }
+                            Err(()) => {
+                                // Error already reported by parse()
+                                // Clear buffer and return to prompt
+                                input_buffer.clear();
+                            }
+                        }
                     }
                 }
             }
             Err(ReadlineError::Interrupted) => {
                 println!("^C");
-                // Ctrl-C: clear current line but don't exit
+                // Ctrl-C: clear input buffer and return to main prompt
+                input_buffer.clear();
                 continue;
             }
             Err(ReadlineError::Eof) => {
@@ -92,7 +126,7 @@ fn run_repl() -> rustyline::Result<()> {
 }
 
 /// Handle a special command starting with ':'.
-fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>) -> CommandResult {
+fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>, input_buffer: &mut String) -> CommandResult {
     match cmd {
         ":help" | ":h" => {
             println!("Available commands:");
@@ -123,7 +157,10 @@ fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>) -> CommandResult 
             }
             CommandResult::Continue
         }
-        ":clear" => CommandResult::Clear,
+        ":clear" => {
+            input_buffer.clear();
+            CommandResult::Clear
+        }
         _ => {
             println!("Unknown command: {}", cmd);
             println!("Type :help for available commands");
