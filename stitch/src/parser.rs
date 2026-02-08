@@ -4,7 +4,7 @@ use chumsky::input::Input;
 use chumsky::pratt::*;
 use chumsky::prelude::*;
 
-use crate::ast::{Ast, BinOp, Connection, Expression, FlowDefinition, FlowStatement, NodeProperty, PortRef, Statement};
+use crate::ast::{Ast, BinOp, Connection, Expression, FlowDefinition, FlowStatement, NodeDefinition, NodeProperty, PortRef, Statement, TypeAnnotation, TypedParameter};
 use crate::lexer::Token;
 use crate::span::{SimpleSpan, Spanned};
 
@@ -310,6 +310,16 @@ where
                     span,
                 }
             }),
+            // Assignment operator (precedence 0, right-associative)
+            infix(right(0), just(Token::Assign), |left: Expression, _, right: Expression, _| {
+                let span = SimpleSpan::from(left.span().start..right.span().end);
+                Expression::BinaryOp {
+                    op: BinOp::Assign,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                }
+            }),
         ))
     })
 }
@@ -331,6 +341,48 @@ where
             port,
             span: e.span(),
         })
+}
+
+/// Creates a parser for type annotations.
+fn type_annotation_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, TypeAnnotation, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    select! { Token::Identifier(name) => name.clone() }
+        .map_with(|name, e| TypeAnnotation {
+            name,
+            span: e.span(),
+        })
+}
+
+/// Creates a parser for typed parameters (name: Type).
+fn typed_parameter_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, TypedParameter, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    select! { Token::Identifier(name) => name.clone() }
+        .then_ignore(just(Token::Colon))
+        .then(type_annotation_parser())
+        .map_with(|(name, type_annotation), e| TypedParameter {
+            name,
+            type_annotation,
+            span: e.span(),
+        })
+}
+
+/// Creates a parser for parameter lists: (param1: Type, param2: Type, ...)
+fn parameter_list_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Vec<TypedParameter>, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    typed_parameter_parser()
+        .separated_by(just(Token::Comma))
+        .allow_trailing()
+        .collect::<Vec<_>>()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
 }
 
 /// Creates a parser for connections (source -> target).
@@ -397,21 +449,46 @@ fn statement_parser<'tokens, 'src: 'tokens, I>(
 where
     I: Input<'tokens, Token = Token, Span = SimpleSpan>,
 {
-    let let_stmt = just(Token::Let)
-        .ignore_then(select! { Token::Identifier(name) => name.clone() })
-        .then_ignore(just(Token::Assign))
-        .then(expr_parser())
-        .then_ignore(just(Token::Semicolon).or_not())
-        .map(|(name, expression)| Statement::Let { name, expression });
+    recursive(|stmt| {
+        let let_stmt = just(Token::Let)
+            .ignore_then(select! { Token::Identifier(name) => name.clone() })
+            .then_ignore(just(Token::Assign))
+            .then(expr_parser())
+            .then_ignore(just(Token::Semicolon).or_not())
+            .map(|(name, expression)| Statement::Let { name, expression });
 
-    let flow_stmt = flow_parser().map(Statement::Flow);
+        let flow_stmt = flow_parser().map(Statement::Flow);
 
-    let expr_stmt = expr_parser()
-        .then_ignore(just(Token::Semicolon).or_not())
-        .map(|expression| Statement::Expression { expression });
+        let node_stmt = just(Token::Node)
+            .ignore_then(select! { Token::Identifier(name) => name.clone() })
+            .then(parameter_list_parser())
+            .then(
+                just(Token::Arrow)
+                    .ignore_then(parameter_list_parser())
+                    .or_not()
+            )
+            .then(
+                stmt
+                    .repeated()
+                    .collect::<Vec<_>>()
+                    .delimited_by(just(Token::LBrace), just(Token::RBrace))
+            )
+            .map_with(|(((name, inputs), outputs), body), e| NodeDefinition {
+                name,
+                inputs,
+                outputs: outputs.unwrap_or_default(),
+                body,
+                span: e.span(),
+            })
+            .map(Statement::Node);
 
-    // Try let_stmt first, then flow, then fall back to expr_stmt
-    choice((let_stmt, flow_stmt, expr_stmt))
+        let expr_stmt = expr_parser()
+            .then_ignore(just(Token::Semicolon).or_not())
+            .map(|expression| Statement::Expression { expression });
+
+        // Try let_stmt first, then flow, then node, then fall back to expr_stmt
+        choice((let_stmt, flow_stmt, node_stmt, expr_stmt))
+    })
 }
 
 /// Creates a parser for a complete program.
@@ -1583,5 +1660,247 @@ mod tests {
         assert_eq!(ast.statements.len(), 2);
         assert!(matches!(&ast.statements[0], Statement::Let { .. }));
         assert!(matches!(&ast.statements[1], Statement::Flow(_)));
+    }
+
+    // ========================================================================
+    // Assignment Tests
+    // ========================================================================
+
+    #[test]
+    fn test_assignment_expression() {
+        let ast = parse_src("x = 5");
+        if let Statement::Expression { expression } = &ast.statements[0] {
+            match expression {
+                Expression::BinaryOp { op, left, right, .. } => {
+                    assert_eq!(*op, BinOp::Assign);
+                    assert!(matches!(**left, Expression::Identifier { ref name, .. } if name == "x"));
+                    assert!(matches!(**right, Expression::IntLiteral { value: 5, .. }));
+                }
+                _ => panic!("Expected BinaryOp with Assign"),
+            }
+        } else {
+            panic!("Expected Expression statement");
+        }
+    }
+
+    #[test]
+    fn test_assignment_precedence() {
+        // x = y + 1 should parse as x = (y + 1)
+        let ast = parse_src("x = y + 1");
+        if let Statement::Expression { expression } = &ast.statements[0] {
+            match expression {
+                Expression::BinaryOp { op: BinOp::Assign, right, .. } => {
+                    assert!(matches!(**right, Expression::BinaryOp { op: BinOp::Add, .. }));
+                }
+                _ => panic!("Expected assignment with addition on right"),
+            }
+        } else {
+            panic!("Expected Expression statement");
+        }
+    }
+
+    #[test]
+    fn test_assignment_right_associative() {
+        // a = b = c should parse as a = (b = c)
+        let ast = parse_src("a = b = c");
+        if let Statement::Expression { expression } = &ast.statements[0] {
+            match expression {
+                Expression::BinaryOp { op: BinOp::Assign, left, right, .. } => {
+                    assert!(matches!(**left, Expression::Identifier { ref name, .. } if name == "a"));
+                    assert!(matches!(**right, Expression::BinaryOp { op: BinOp::Assign, .. }));
+                }
+                _ => panic!("Expected nested assignment"),
+            }
+        } else {
+            panic!("Expected Expression statement");
+        }
+    }
+
+    // ========================================================================
+    // Node Definition Tests
+    // ========================================================================
+
+    #[test]
+    fn test_empty_node() {
+        let ast = parse_src("node foo() -> () {}");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.name, "foo");
+            assert!(node.inputs.is_empty());
+            assert!(node.outputs.is_empty());
+            assert!(node.body.is_empty());
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_single_input() {
+        let ast = parse_src("node foo(x: String) -> () {}");
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.inputs.len(), 1);
+            assert_eq!(node.inputs[0].name, "x");
+            assert_eq!(node.inputs[0].type_annotation.name, "String");
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_single_output() {
+        let ast = parse_src("node foo() -> (result: i32) {}");
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert!(node.inputs.is_empty());
+            assert_eq!(node.outputs.len(), 1);
+            assert_eq!(node.outputs[0].name, "result");
+            assert_eq!(node.outputs[0].type_annotation.name, "i32");
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_multiple_inputs() {
+        let ast = parse_src("node add(a: i32, b: i32) -> (sum: i32) {}");
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.inputs.len(), 2);
+            assert_eq!(node.inputs[0].name, "a");
+            assert_eq!(node.inputs[0].type_annotation.name, "i32");
+            assert_eq!(node.inputs[1].name, "b");
+            assert_eq!(node.inputs[1].type_annotation.name, "i32");
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_trailing_comma() {
+        let ast = parse_src("node foo(x: String,) -> (y: String,) {}");
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.inputs.len(), 1);
+            assert_eq!(node.outputs.len(), 1);
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_with_assignment() {
+        let ast = parse_src(r#"
+            node foo(x: i32) -> (y: i32) {
+                y = x + 1
+            }
+        "#);
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.body.len(), 1);
+            match &node.body[0] {
+                Statement::Expression { expression: Expression::BinaryOp { op: BinOp::Assign, .. } } => {
+                    // Success
+                }
+                _ => panic!("Expected assignment in body"),
+            }
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_language_md_example() {
+        // The exact example from language.md lines 95-101
+        let ast = parse_src(r#"
+            node foo(input: String) -> (output: String) {
+                if input == "Foo" {
+                    output = "foo"
+                } else {
+                    output = "not foo"
+                }
+            }
+        "#);
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.name, "foo");
+            assert_eq!(node.inputs.len(), 1);
+            assert_eq!(node.inputs[0].name, "input");
+            assert_eq!(node.outputs.len(), 1);
+            assert_eq!(node.outputs[0].name, "output");
+            assert_eq!(node.body.len(), 1);
+            // Body should be an if-else expression statement
+            assert!(matches!(&node.body[0], Statement::Expression { expression: Expression::If { .. } }));
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_without_outputs() {
+        let ast = parse_src("node logger(msg: String) {}");
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.inputs.len(), 1);
+            assert!(node.outputs.is_empty());
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_multiple_nodes() {
+        let ast = parse_src(r#"
+            node add(a: i32, b: i32) -> (sum: i32) {}
+            node mul(a: i32, b: i32) -> (product: i32) {}
+        "#);
+        assert_eq!(ast.statements.len(), 2);
+        assert!(matches!(&ast.statements[0], Statement::Node(n) if n.name == "add"));
+        assert!(matches!(&ast.statements[1], Statement::Node(n) if n.name == "mul"));
+    }
+
+    #[test]
+    fn test_node_mixed_with_flow() {
+        let ast = parse_src(r#"
+            node foo(a: i32) -> (b: i32) {}
+            flow main {}
+        "#);
+        assert_eq!(ast.statements.len(), 2);
+        assert!(matches!(&ast.statements[0], Statement::Node(_)));
+        assert!(matches!(&ast.statements[1], Statement::Flow(_)));
+    }
+
+    #[test]
+    fn test_node_with_let_statement() {
+        let ast = parse_src(r#"
+            node foo(x: i32) -> (y: i32) {
+                let temp = x * 2;
+                y = temp + 1
+            }
+        "#);
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.body.len(), 2);
+            assert!(matches!(&node.body[0], Statement::Let { .. }));
+            assert!(matches!(&node.body[1], Statement::Expression { .. }));
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_multiple_outputs() {
+        let ast = parse_src("node divmod(a: i32, b: i32) -> (quotient: i32, remainder: i32) {}");
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.outputs.len(), 2);
+            assert_eq!(node.outputs[0].name, "quotient");
+            assert_eq!(node.outputs[1].name, "remainder");
+        } else {
+            panic!("Expected Node statement");
+        }
+    }
+
+    #[test]
+    fn test_node_complex_types() {
+        let ast = parse_src("node process(data: DataType, config: ConfigType) -> (result: ResultType) {}");
+        if let Statement::Node(node) = &ast.statements[0] {
+            assert_eq!(node.inputs[0].type_annotation.name, "DataType");
+            assert_eq!(node.inputs[1].type_annotation.name, "ConfigType");
+            assert_eq!(node.outputs[0].type_annotation.name, "ResultType");
+        } else {
+            panic!("Expected Node statement");
+        }
     }
 }

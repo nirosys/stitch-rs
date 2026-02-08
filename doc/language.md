@@ -25,11 +25,9 @@ More specific goals:
   - [x] List
   - [x] Map
 - [ ] Functions
-  - [ ] Definition Syntax
   - [ ] Function Expression / Lambdas
   - [ ] Function Calls
-- [ ] Node Implementation
-  - [ ] Syntax Decided
+- [x] Node Implementation
 - [x] Flow Syntax
 - [ ] Control Flow
   - [x] `if` / `else`
@@ -86,6 +84,23 @@ Some nodes can have multiple outputs and/or multiple inputs. These can be refere
 ```
 
 Within the definition of a flow the only operations that can be used are creating nodes, and creating connections between them.
+
+#### Node Definitions
+Stitch allows the creation of node types as well as flows. This allows users who need to augment the library of pre-implemented nodes
+with their own definitions. The intent is to provide minor adjustments to data and specialized nodes for handling data normalization
+or other computational tasks.
+
+A node can be defined like so:
+```
+node foo(input: String) -> (output: String) {
+    if input == "Foo" {
+       output = "foo"
+    } else {
+       output = "not foo"
+    }
+}
+```
+
 
 #### Data Types
 Stitch supports a few basic data types:

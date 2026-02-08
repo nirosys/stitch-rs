@@ -10,6 +10,21 @@ pub struct PortRef {
     pub span: SimpleSpan,
 }
 
+/// A type annotation: Type
+#[derive(Debug, PartialEq, Clone)]
+pub struct TypeAnnotation {
+    pub name: String,
+    pub span: SimpleSpan,
+}
+
+/// A typed parameter in node definition: name: Type
+#[derive(Debug, PartialEq, Clone)]
+pub struct TypedParameter {
+    pub name: String,
+    pub type_annotation: TypeAnnotation,
+    pub span: SimpleSpan,
+}
+
 /// A connection: source -> target
 #[derive(Debug, PartialEq)]
 pub struct Connection {
@@ -41,6 +56,16 @@ pub struct FlowDefinition {
     pub span: SimpleSpan,
 }
 
+/// A node definition
+#[derive(Debug, PartialEq)]
+pub struct NodeDefinition {
+    pub name: String,
+    pub inputs: Vec<TypedParameter>,
+    pub outputs: Vec<TypedParameter>,
+    pub body: Vec<Statement>,
+    pub span: SimpleSpan,
+}
+
 #[derive(Default, Debug)]
 pub struct Ast {
     pub statements: Vec<Statement>,
@@ -58,6 +83,9 @@ pub enum Statement {
 
     /// Flow definition
     Flow(FlowDefinition),
+
+    /// Node definition
+    Node(NodeDefinition),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +108,9 @@ pub enum BinOp {
     // Logical
     And,
     Or,
+
+    // Assignment
+    Assign,
 }
 
 impl std::fmt::Display for BinOp {
@@ -98,6 +129,7 @@ impl std::fmt::Display for BinOp {
             BinOp::GreatEq => write!(f, ">="),
             BinOp::And => write!(f, "and"),
             BinOp::Or => write!(f, "or"),
+            BinOp::Assign => write!(f, "="),
         }
     }
 }
