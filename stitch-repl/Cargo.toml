@@ -9,3 +9,4 @@ edition = "2018"
 [dependencies]
 stitch = { path = "../stitch", package = "stitch-rs" }
 rustyline = "14"
+clap = { version = "4.5", features = ["derive"] }
