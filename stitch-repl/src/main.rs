@@ -14,6 +14,7 @@ enum CommandResult {
     Continue,
     Quit,
     Clear,
+    Build { filename: Option<String> },
 }
 
 fn main() {
@@ -60,6 +61,11 @@ fn run_repl() -> rustyline::Result<()> {
                             program.clear();
                             current_ast = None;
                             println!("Cleared.");
+                        }
+                        CommandResult::Build { filename } => {
+                            if let Err(e) = handle_build(&current_ast, filename) {
+                                eprintln!("✗ Build failed: {}", e);
+                            }
                         }
                         CommandResult::Continue => {}
                     }
@@ -135,6 +141,7 @@ fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>, input_buffer: &mu
             println!("  :ast         Pretty-print the current AST");
             println!("  :source      Show accumulated source code");
             println!("  :clear       Clear the program buffer and AST");
+            println!("  :build, :b [file]  Compile to WASM (default: output.wasm)");
             CommandResult::Continue
         }
         ":quit" | ":q" => {
@@ -161,10 +168,47 @@ fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>, input_buffer: &mu
             input_buffer.clear();
             CommandResult::Clear
         }
+        _ if cmd.starts_with(":build") || cmd.starts_with(":b") => {
+            let parts: Vec<&str> = cmd.split_whitespace().collect();
+            let filename = if parts.len() > 1 {
+                Some(parts[1].to_string())
+            } else {
+                None
+            };
+            CommandResult::Build { filename }
+        }
         _ => {
             println!("Unknown command: {}", cmd);
             println!("Type :help for available commands");
             CommandResult::Continue
         }
     }
+}
+
+/// Handle the :build command to compile the current program to WASM.
+fn handle_build(
+    ast: &Option<Ast>,
+    filename: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Validate AST exists
+    let ast = ast
+        .as_ref()
+        .ok_or("No program to compile. Enter some code first.")?;
+
+    // Determine output filename
+    let output_path = filename.unwrap_or_else(|| "output.wasm".to_string());
+
+    // Compile to WASM
+    let result = stitch::compile(ast, stitch::CompilerOptions::default())?;
+
+    // Write WASM bytes to file
+    std::fs::write(&output_path, &result.wasm_bytes)?;
+
+    // Display success message with metadata
+    println!("✓ Compiled successfully to '{}'", output_path);
+    println!("  Flows: {:?}", result.metadata.flows);
+    println!("  Nodes: {:?}", result.metadata.nodes);
+    println!("  WASM size: {} bytes", result.wasm_bytes.len());
+
+    Ok(())
 }

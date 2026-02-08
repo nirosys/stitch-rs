@@ -9,3 +9,15 @@ edition = "2021"
 [dependencies]
 chumsky = { version = "0.11", features = ["pratt"] }
 ariadne = "0.4"
+
+# WASM generation
+wasm-encoder = "0.244"
+wit-component = "0.244"
+wit-parser = "0.244"
+
+# Protobuf for DAG encoding
+prost = "0.14"
+prost-types = "0.14"
+
+[build-dependencies]
+prost-build = "0.14"

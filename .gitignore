@@ -1,2 +1,6 @@
 /target
 Cargo.lock
+
+# Generated protobuf code (should only be in target/debug/build)
+stitch/src/proto/*.rs
+!stitch/src/proto/mod.rs

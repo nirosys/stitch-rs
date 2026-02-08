@@ -26,7 +26,7 @@ pub struct TypedParameter {
 }
 
 /// A connection: source -> target
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct Connection {
     pub source: PortRef,
     pub target: PortRef,
@@ -34,7 +34,7 @@ pub struct Connection {
 }
 
 /// A property in node instantiation: name = value
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct NodeProperty {
     pub name: String,
     pub value: Expression,
@@ -42,14 +42,14 @@ pub struct NodeProperty {
 }
 
 /// Statements within a flow body
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum FlowStatement {
     Let { name: String, expression: Expression },
     Connection(Connection),
 }
 
 /// A flow definition
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct FlowDefinition {
     pub name: String,
     pub body: Vec<FlowStatement>,
@@ -57,7 +57,7 @@ pub struct FlowDefinition {
 }
 
 /// A node definition
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub struct NodeDefinition {
     pub name: String,
     pub inputs: Vec<TypedParameter>,
@@ -71,7 +71,7 @@ pub struct Ast {
     pub statements: Vec<Statement>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Statement {
     Let {
         name: String,
@@ -88,7 +88,7 @@ pub enum Statement {
     Node(NodeDefinition),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum BinOp {
     // Arithmetic
     Add,
@@ -134,7 +134,7 @@ impl std::fmt::Display for BinOp {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Expression {
     Identifier {
         name: String,
