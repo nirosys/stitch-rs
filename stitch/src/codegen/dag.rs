@@ -52,7 +52,7 @@ impl FlowDAG {
 
         for stmt in &flow.body {
             match stmt {
-                FlowStatement::Let { name: _name, expression: _expression } => {
+                FlowStatement::Let { name: _name, expression: _expression, .. } => {
                     // Extract node instantiation
                     // TODO: Convert let_stmt to DAGNode
                 }

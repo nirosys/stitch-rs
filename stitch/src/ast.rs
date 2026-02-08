@@ -44,7 +44,11 @@ pub struct NodeProperty {
 /// Statements within a flow body
 #[derive(Debug, PartialEq, Clone)]
 pub enum FlowStatement {
-    Let { name: String, expression: Expression },
+    Let {
+        name: String,
+        type_annotation: Option<TypeAnnotation>,
+        expression: Expression,
+    },
     Connection(Connection),
 }
 
@@ -92,6 +96,7 @@ pub struct Ast {
 pub enum Statement {
     Let {
         name: String,
+        type_annotation: Option<TypeAnnotation>,
         expression: Expression,
     },
 
@@ -108,7 +113,7 @@ pub enum Statement {
     Function(FunctionDefinition),
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub enum BinOp {
     // Arithmetic
     Add,

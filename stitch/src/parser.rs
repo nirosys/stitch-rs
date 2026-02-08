@@ -19,10 +19,19 @@ where
         let block = recursive(|_block| {
             let let_stmt = just(Token::Let)
                 .ignore_then(select! { Token::Identifier(name) => name.clone() })
+                .then(
+                    just(Token::Colon)
+                        .ignore_then(type_annotation_parser())
+                        .or_not()
+                )
                 .then_ignore(just(Token::Assign))
                 .then(expr.clone())
                 .then_ignore(just(Token::Semicolon).or_not())
-                .map(|(name, expression)| Statement::Let { name, expression });
+                .map(|((name, type_annotation), expression)| Statement::Let {
+                    name,
+                    type_annotation,
+                    expression,
+                });
 
             let expr_stmt = expr
                 .clone()
@@ -175,10 +184,19 @@ where
                             .ignore_then({
                                 let let_stmt = just(Token::Let)
                                     .ignore_then(select! { Token::Identifier(name) => name.clone() })
+                                    .then(
+                                        just(Token::Colon)
+                                            .ignore_then(type_annotation_parser())
+                                            .or_not()
+                                    )
                                     .then_ignore(just(Token::Assign))
                                     .then(expr.clone())
                                     .then_ignore(just(Token::Semicolon).or_not())
-                                    .map(|(name, expression)| Statement::Let { name, expression });
+                                    .map(|((name, type_annotation), expression)| Statement::Let {
+                                        name,
+                                        type_annotation,
+                                        expression,
+                                    });
 
                                 let expr_stmt = expr
                                     .clone()
@@ -474,10 +492,19 @@ where
 {
     let let_stmt = just(Token::Let)
         .ignore_then(select! { Token::Identifier(name) => name.clone() })
+        .then(
+            just(Token::Colon)
+                .ignore_then(type_annotation_parser())
+                .or_not()
+        )
         .then_ignore(just(Token::Assign))
         .then(expr_parser())
         .then_ignore(just(Token::Semicolon).or_not())
-        .map(|(name, expression)| FlowStatement::Let { name, expression });
+        .map(|((name, type_annotation), expression)| FlowStatement::Let {
+            name,
+            type_annotation,
+            expression,
+        });
 
     let connection = connection_parser()
         .then_ignore(just(Token::Semicolon).or_not())
@@ -517,10 +544,19 @@ where
     recursive(|stmt| {
         let let_stmt = just(Token::Let)
             .ignore_then(select! { Token::Identifier(name) => name.clone() })
+            .then(
+                just(Token::Colon)
+                    .ignore_then(type_annotation_parser())
+                    .or_not()
+            )
             .then_ignore(just(Token::Assign))
             .then(expr_parser())
             .then_ignore(just(Token::Semicolon).or_not())
-            .map(|(name, expression)| Statement::Let { name, expression });
+            .map(|((name, type_annotation), expression)| Statement::Let {
+                name,
+                type_annotation,
+                expression,
+            });
 
         let flow_stmt = flow_parser().map(Statement::Flow);
 
@@ -637,7 +673,7 @@ mod tests {
     fn test_let_statement_string() {
         let ast = parse_src(r#"let foo = "bar""#);
         assert_eq!(ast.statements.len(), 1);
-        if let Statement::Let { name, expression } = &ast.statements[0] {
+        if let Statement::Let { name, expression, .. } = &ast.statements[0] {
             assert_eq!(name, "foo");
             match expression {
                 Expression::StringLiteral { value, .. } => assert_eq!(value, "bar"),
@@ -652,7 +688,7 @@ mod tests {
     fn test_let_statement_int() {
         let ast = parse_src("let foo = 1;");
         assert_eq!(ast.statements.len(), 1);
-        if let Statement::Let { name, expression } = &ast.statements[0] {
+        if let Statement::Let { name, expression, .. } = &ast.statements[0] {
             assert_eq!(name, "foo");
             match expression {
                 Expression::IntLiteral { value, .. } => assert_eq!(*value, 1),
@@ -667,7 +703,7 @@ mod tests {
     fn test_let_statement_identifier() {
         let ast = parse_src("let foo = bar;");
         assert_eq!(ast.statements.len(), 1);
-        if let Statement::Let { name, expression } = &ast.statements[0] {
+        if let Statement::Let { name, expression, .. } = &ast.statements[0] {
             assert_eq!(name, "foo");
             match expression {
                 Expression::Identifier {
@@ -684,7 +720,7 @@ mod tests {
     fn test_let_statement_bool() {
         let ast = parse_src("let foo = true;");
         assert_eq!(ast.statements.len(), 1);
-        if let Statement::Let { name, expression } = &ast.statements[0] {
+        if let Statement::Let { name, expression, .. } = &ast.statements[0] {
             assert_eq!(name, "foo");
             match expression {
                 Expression::BooleanLiteral { value, .. } => assert!(*value),
@@ -1649,7 +1685,7 @@ mod tests {
             assert_eq!(flow.name, "main");
             assert_eq!(flow.body.len(), 1);
             match &flow.body[0] {
-                FlowStatement::Let { name, expression } => {
+                FlowStatement::Let { name, expression, .. } => {
                     assert_eq!(name, "reader");
                     assert!(matches!(expression, Expression::NodeInstantiation { .. }));
                 }
@@ -2173,7 +2209,7 @@ mod tests {
     fn test_simple_lambda() {
         use crate::ast::FunctionBody;
         let ast = parse_src("let f = fn(x: i32): x + 1");
-        if let Statement::Let { name, expression } = &ast.statements[0] {
+        if let Statement::Let { name, expression, .. } = &ast.statements[0] {
             assert_eq!(name, "f");
             if let Expression::Lambda { parameters, return_types, body, .. } = expression {
                 assert_eq!(parameters.len(), 1);
@@ -2284,7 +2320,7 @@ mod tests {
         let ast = parse_src("let f = fn(x: i32): x + 1; let y = f(5);");
         assert_eq!(ast.statements.len(), 2);
         // First statement should be lambda
-        if let Statement::Let { name, expression } = &ast.statements[0] {
+        if let Statement::Let { name, expression, .. } = &ast.statements[0] {
             assert_eq!(name, "f");
             if let Expression::Lambda { .. } = expression {
                 // Good
@@ -2293,7 +2329,7 @@ mod tests {
             }
         }
         // Second statement should be function call
-        if let Statement::Let { name, expression } = &ast.statements[1] {
+        if let Statement::Let { name, expression, .. } = &ast.statements[1] {
             assert_eq!(name, "y");
             if let Expression::Call { .. } = expression {
                 // Good
