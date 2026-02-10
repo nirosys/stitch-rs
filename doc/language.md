@@ -19,7 +19,7 @@ More specific goals:
   - [ ] Float
   - [x] Bool
   - [x] String
-  - [ ] Function
+  - [x] Function
   - [x] List
   - [x] Node
   - [x] List

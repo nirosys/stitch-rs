@@ -304,6 +304,12 @@ impl TypeChecker {
             self.env.define(input.name.clone(), ty);
         }
 
+        // Bind outputs
+        for output in &node.outputs {
+            let ty = Type::from_annotation(&output.type_annotation)?;
+            self.env.define(output.name.clone(), ty);
+        }
+
         // Type check body statements
         for stmt in &node.body {
             self.check_statement(stmt)?;

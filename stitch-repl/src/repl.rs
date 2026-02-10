@@ -1,11 +1,38 @@
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
-use stitch::ast::Ast;
-use stitch::parse;
+use stitch::ast::{Ast, Statement};
+use stitch::parse_and_typecheck;
+use stitch::typechecker::{TypedAst, TypedStatement};
 
 use crate::input::{check_input_completeness, InputState};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Extract raw AST from TypedAst for compilation.
+/// This is temporary until the compiler is updated to work with TypedAst directly.
+fn extract_ast_from_typed(typed_ast: &TypedAst) -> Ast {
+    let statements = typed_ast.statements.iter().map(|typed_stmt| {
+        match typed_stmt {
+            TypedStatement::Let { name, expression, .. } => {
+                Statement::Let {
+                    name: name.clone(),
+                    type_annotation: None,
+                    expression: expression.expr.clone(),
+                }
+            }
+            TypedStatement::Expression { expression } => {
+                Statement::Expression {
+                    expression: expression.expr.clone(),
+                }
+            }
+            TypedStatement::Function(func) => Statement::Function(func.clone()),
+            TypedStatement::Node(node) => Statement::Node(node.clone()),
+            TypedStatement::Flow(flow) => Statement::Flow(flow.clone()),
+        }
+    }).collect();
+
+    Ast { statements }
+}
 
 /// Result of handling a special command.
 enum CommandResult {
@@ -18,7 +45,7 @@ enum CommandResult {
 pub fn run_repl() -> rustyline::Result<()> {
     let mut rl = DefaultEditor::new()?;
     let mut program = String::new();
-    let mut current_ast: Option<Ast> = None;
+    let mut current_typed_ast: Option<TypedAst> = None;
     let mut input_buffer = String::new();
 
     println!("Stitch REPL v{}", VERSION);
@@ -46,15 +73,15 @@ pub fn run_repl() -> rustyline::Result<()> {
 
                 // Handle special commands (only when buffer is empty)
                 if line.trim().starts_with(':') {
-                    match handle_command(line.trim(), &program, &current_ast, &mut input_buffer) {
+                    match handle_command(line.trim(), &program, &current_typed_ast, &mut input_buffer) {
                         CommandResult::Quit => break,
                         CommandResult::Clear => {
                             program.clear();
-                            current_ast = None;
+                            current_typed_ast = None;
                             println!("Cleared.");
                         }
                         CommandResult::Build { filename } => {
-                            if let Err(e) = handle_build(&current_ast, filename) {
+                            if let Err(e) = handle_build(&current_typed_ast, filename) {
                                 eprintln!("✗ Build failed: {}", e);
                             }
                         }
@@ -85,16 +112,16 @@ pub fn run_repl() -> rustyline::Result<()> {
                             format!("{}{}\n", program, input_buffer)
                         };
 
-                        match parse(&candidate, "<repl>") {
-                            Ok(ast) => {
+                        match parse_and_typecheck(&candidate, "<repl>") {
+                            Ok(typed_ast) => {
                                 // Success: add to history, commit to program, clear buffer
                                 let _ = rl.add_history_entry(&input_buffer);
                                 program = candidate;
-                                current_ast = Some(ast);
+                                current_typed_ast = Some(typed_ast);
                                 input_buffer.clear();
                             }
                             Err(()) => {
-                                // Error already reported by parse()
+                                // Errors already reported by parse_and_typecheck()
                                 // Clear buffer and return to prompt
                                 input_buffer.clear();
                             }
@@ -123,16 +150,17 @@ pub fn run_repl() -> rustyline::Result<()> {
 }
 
 /// Handle a special command starting with ':'.
-fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>, input_buffer: &mut String) -> CommandResult {
+fn handle_command(cmd: &str, program: &str, typed_ast: &Option<TypedAst>, input_buffer: &mut String) -> CommandResult {
     match cmd {
         ":help" | ":h" => {
             println!("Available commands:");
-            println!("  :help, :h    Show this help message");
-            println!("  :quit, :q    Exit the REPL");
-            println!("  :ast         Pretty-print the current AST");
-            println!("  :source      Show accumulated source code");
-            println!("  :clear       Clear the program buffer and AST");
-            println!("  :build, :b [file]  Compile to WASM (default: output.wasm)");
+            println!("  :help, :h         Show this help message");
+            println!("  :quit, :q         Exit the REPL");
+            println!("  :ast              Pretty-print the current typed AST");
+            println!("  :types            Show type information for all variables");
+            println!("  :source           Show accumulated source code");
+            println!("  :clear            Clear the program buffer and AST");
+            println!("  :build, :b [file] Compile to WASM (default: output.wasm)");
             CommandResult::Continue
         }
         ":quit" | ":q" => {
@@ -140,10 +168,23 @@ fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>, input_buffer: &mu
             CommandResult::Quit
         }
         ":ast" => {
-            if let Some(ast) = ast {
-                println!("{:#?}", ast);
+            if let Some(typed_ast) = typed_ast {
+                println!("{:#?}", typed_ast);
             } else {
                 println!("(no AST - enter some valid code first)");
+            }
+            CommandResult::Continue
+        }
+        ":types" => {
+            if let Some(typed_ast) = typed_ast {
+                println!("Variable types:");
+                for stmt in &typed_ast.statements {
+                    if let TypedStatement::Let { name, ty, .. } = stmt {
+                        println!("  {} : {}", name, ty);
+                    }
+                }
+            } else {
+                println!("(no type information - enter some valid code first)");
             }
             CommandResult::Continue
         }
@@ -178,19 +219,22 @@ fn handle_command(cmd: &str, program: &str, ast: &Option<Ast>, input_buffer: &mu
 
 /// Handle the :build command to compile the current program to WASM.
 fn handle_build(
-    ast: &Option<Ast>,
+    typed_ast: &Option<TypedAst>,
     filename: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Validate AST exists
-    let ast = ast
+    // Validate TypedAst exists
+    let typed_ast = typed_ast
         .as_ref()
         .ok_or("No program to compile. Enter some code first.")?;
+
+    // Extract raw AST for compilation (temporary until compiler updated)
+    let ast = extract_ast_from_typed(typed_ast);
 
     // Determine output filename
     let output_path = filename.unwrap_or_else(|| "output.wasm".to_string());
 
     // Compile to WASM
-    let result = stitch::compile(ast, stitch::CompilerOptions::default())?;
+    let result = stitch::compile(&ast, stitch::CompilerOptions::default())?;
 
     // Write WASM bytes to file
     std::fs::write(&output_path, &result.wasm_bytes)?;
