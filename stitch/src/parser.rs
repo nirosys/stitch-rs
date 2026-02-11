@@ -526,6 +526,42 @@ where
         })
 }
 
+/// Creates a parser for expressions allowed in flow context (node instantiation only).
+fn flow_expr_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Expression, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    recursive(|_flow_expr| {
+        // Node property: name = value ;
+        let node_property = select! { Token::Identifier(name) => name.clone() }
+            .then_ignore(just(Token::Assign))
+            .then(expr_parser())  // Property values can be any expression
+            .then_ignore(just(Token::Semicolon))
+            .map_with(|(name, value), e| NodeProperty {
+                name,
+                value,
+                span: e.span(),
+            });
+
+        // Node instantiation body: { prop = value; ... }
+        let node_inst_body = node_property
+            .repeated()
+            .collect::<Vec<_>>()
+            .delimited_by(just(Token::LBrace), just(Token::RBrace));
+
+        // Node instantiation ONLY: Identifier { ... }
+        select! { Token::Identifier(name) => name.clone() }
+            .then(node_inst_body)
+            .map_with(|(node_type, properties), e| Expression::NodeInstantiation {
+                node_type,
+                properties,
+                span: e.span(),
+            })
+            .labelled("node instantiation")
+    })
+}
+
 /// Creates a parser for flow statements (let or connection).
 fn flow_statement_parser<'tokens, 'src: 'tokens, I>(
 ) -> impl Parser<'tokens, I, FlowStatement, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
@@ -540,7 +576,7 @@ where
                 .or_not()
         )
         .then_ignore(just(Token::Assign))
-        .then(expr_parser())
+        .then(flow_expr_parser())
         .then_ignore(just(Token::Semicolon).or_not())
         .map(|((name, type_annotation), expression)| FlowStatement::Let {
             name,
@@ -2717,5 +2753,80 @@ fn calculateSum(numbers: List) -> (sum: i32) {
             assert!(ast.statements.len() > 0);
         }
         println!("\n✓ All integration tests passed!");
+    }
+
+    // Flow context syntax enforcement tests
+
+    #[test]
+    fn test_flow_accepts_node_instantiation() {
+        let src = "flow main { let x = Node{}; }";
+        let ast = parse_src(src);
+        assert_eq!(ast.statements.len(), 1);
+    }
+
+    #[test]
+    fn test_flow_accepts_node_instantiation_with_properties() {
+        let src = "flow main { let x = Add { a = 1; b = 2; }; }";
+        let ast = parse_src(src);
+        assert_eq!(ast.statements.len(), 1);
+    }
+
+    #[test]
+    fn test_flow_rejects_arithmetic_expression() {
+        let src = "flow main { let x = 1 + 2; }";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject arithmetic in flow let");
+    }
+
+    #[test]
+    fn test_flow_rejects_function_call() {
+        let src = "flow main { let x = foo(); }";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject function call in flow let");
+    }
+
+    #[test]
+    fn test_flow_rejects_if_expression() {
+        let src = "flow main { let x = if true { Node{} } else { Node{} }; }";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject if expression in flow let");
+    }
+
+    #[test]
+    fn test_flow_rejects_foreach_loop() {
+        let src = "flow main { foreach x in [1,2,3] { let node = Node{}; } }";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject foreach in flow body");
+    }
+
+    #[test]
+    fn test_flow_rejects_literal() {
+        let src = "flow main { let x = 42; }";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject literal in flow let");
+    }
+
+    #[test]
+    fn test_node_body_allows_full_syntax() {
+        let src = "node Add(a: i32, b: i32) -> (sum: i32) { let sum = a + b; }";
+        let ast = parse_src(src);
+        assert_eq!(ast.statements.len(), 1);
+    }
+
+    #[test]
+    fn test_function_body_allows_full_syntax() {
+        let src = "fn compute(x: i32) -> (result: i32) { let result = if x > 0 { x * 2 } else { 0 }; }";
+        let ast = parse_src(src);
+        assert_eq!(ast.statements.len(), 1);
     }
 }
