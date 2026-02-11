@@ -41,6 +41,21 @@ pub struct NodeProperty {
     pub span: SimpleSpan,
 }
 
+/// Pattern for foreach loop variable binding
+#[derive(Debug, PartialEq, Clone)]
+pub enum ForEachPattern {
+    /// Single variable binding: foreach x in ...
+    Single {
+        name: String,
+        span: SimpleSpan,
+    },
+    /// Tuple binding: foreach (a, b) in ...
+    Tuple {
+        names: Vec<String>,
+        span: SimpleSpan,
+    },
+}
+
 /// Statements within a flow body
 #[derive(Debug, PartialEq, Clone)]
 pub enum FlowStatement {
@@ -221,6 +236,14 @@ pub enum Expression {
         span: SimpleSpan,
     },
 
+    /// Foreach expression: foreach pattern in iterable { body }
+    Foreach {
+        pattern: ForEachPattern,
+        iterable: Box<Expression>,
+        body: Box<Expression>,
+        span: SimpleSpan,
+    },
+
     /// Map literal: {"key": expr, ...}
     MapLiteral {
         entries: Vec<(String, Expression)>,
@@ -271,6 +294,7 @@ impl Expression {
             Expression::BinaryOp { span, .. } => *span,
             Expression::Block { span, .. } => *span,
             Expression::If { span, .. } => *span,
+            Expression::Foreach { span, .. } => *span,
             Expression::MapLiteral { span, .. } => *span,
             Expression::Index { span, .. } => *span,
             Expression::NodeInstantiation { span, .. } => *span,

@@ -4,7 +4,7 @@ use chumsky::input::Input;
 use chumsky::pratt::*;
 use chumsky::prelude::*;
 
-use crate::ast::{Ast, BinOp, Connection, Expression, FlowDefinition, FlowStatement, FunctionBody, FunctionDefinition, NodeDefinition, NodeProperty, PortRef, Statement, TypeAnnotation, TypedParameter};
+use crate::ast::{Ast, BinOp, Connection, Expression, FlowDefinition, FlowStatement, ForEachPattern, FunctionBody, FunctionDefinition, NodeDefinition, NodeProperty, PortRef, Statement, TypeAnnotation, TypedParameter};
 use crate::lexer::Token;
 use crate::span::{SimpleSpan, Spanned};
 
@@ -69,6 +69,19 @@ where
                     span: e.span(),
                 })
         });
+
+        // Foreach expression: foreach pattern in iterable { body }
+        let foreach_expr = just(Token::Foreach)
+            .ignore_then(foreach_pattern_parser())
+            .then_ignore(just(Token::In))
+            .then(expr.clone())
+            .then(block.clone())
+            .map_with(|((pattern, iterable), body), e| Expression::Foreach {
+                pattern,
+                iterable: Box::new(iterable),
+                body: Box::new(body),
+                span: e.span(),
+            });
 
         // Atoms: literals, identifiers, parenthesized expressions
         let atom = {
@@ -219,7 +232,7 @@ where
                 });
 
             // Note: map_lit must come before block to try it first (maps start with { "string": )
-            choice((int_lit, str_lit, bool_lit, ident_or_node_inst, list_lit, paren, if_expr, lambda, map_lit, block))
+            choice((int_lit, str_lit, bool_lit, ident_or_node_inst, list_lit, paren, if_expr, foreach_expr, lambda, map_lit, block))
         };
 
         // Pratt parser with prefix, postfix, and infix operators
@@ -437,6 +450,35 @@ where
             name,
             span: e.span(),
         })
+}
+
+/// Creates a parser for foreach patterns: x or (x, y)
+fn foreach_pattern_parser<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, ForEachPattern, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    // Single variable: just an identifier
+    let single = select! { Token::Identifier(name) = e =>
+        ForEachPattern::Single {
+            name: name.clone(),
+            span: e.span(),
+        }
+    };
+
+    // Tuple: (name1, name2, ...)
+    let tuple = select! { Token::Identifier(name) => name.clone() }
+        .separated_by(just(Token::Comma))
+        .at_least(2)  // Must have at least 2 names for tuple
+        .collect::<Vec<_>>()
+        .delimited_by(just(Token::LParen), just(Token::RParen))
+        .map_with(|names, e| ForEachPattern::Tuple {
+            names,
+            span: e.span(),
+        });
+
+    // Try tuple first, then fall back to single
+    choice((tuple, single))
 }
 
 /// Creates a parser for typed parameters (name: Type).
@@ -2539,5 +2581,141 @@ fn calculateSum(numbers: List) -> (sum: i32) {
         } else {
             panic!("Expected Function statement");
         }
+    }
+
+    #[test]
+    fn test_foreach_simple_list() {
+        let ast = parse_src("foreach x in [1, 2, 3] { x }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Expression {
+            expression: Expression::Foreach { pattern, iterable, body, .. }
+        } = &ast.statements[0] {
+            // Check pattern is single variable "x"
+            match pattern {
+                ForEachPattern::Single { name, .. } => assert_eq!(name, "x"),
+                _ => panic!("Expected Single pattern"),
+            }
+            // Check iterable is a list literal
+            match iterable.as_ref() {
+                Expression::ListLiteral { elements, .. } => assert_eq!(elements.len(), 3),
+                _ => panic!("Expected ListLiteral"),
+            }
+            // Check body is a block
+            match body.as_ref() {
+                Expression::Block { .. } => {},
+                _ => panic!("Expected Block body"),
+            }
+        } else {
+            panic!("Expected Expression statement with Foreach");
+        }
+    }
+
+    #[test]
+    fn test_foreach_tuple_pattern() {
+        let ast = parse_src(r#"foreach (key, val) in {"a": 1, "b": 2} { key }"#);
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Expression {
+            expression: Expression::Foreach { pattern, iterable, .. }
+        } = &ast.statements[0] {
+            // Check pattern is tuple with 2 names
+            match pattern {
+                ForEachPattern::Tuple { names, .. } => {
+                    assert_eq!(names.len(), 2);
+                    assert_eq!(names[0], "key");
+                    assert_eq!(names[1], "val");
+                },
+                _ => panic!("Expected Tuple pattern"),
+            }
+            // Check iterable is a map literal
+            match iterable.as_ref() {
+                Expression::MapLiteral { entries, .. } => assert_eq!(entries.len(), 2),
+                _ => panic!("Expected MapLiteral"),
+            }
+        } else {
+            panic!("Expected Expression statement with Foreach");
+        }
+    }
+
+    #[test]
+    fn test_foreach_in_let() {
+        let ast = parse_src("let result = foreach x in [1, 2] { x * 2 }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Let { expression, .. } = &ast.statements[0] {
+            match expression {
+                Expression::Foreach { .. } => {},
+                _ => panic!("Expected Foreach expression"),
+            }
+        } else {
+            panic!("Expected Let statement");
+        }
+    }
+
+    #[test]
+    fn test_foreach_nested() {
+        let ast = parse_src("foreach x in [1, 2] { foreach y in [3, 4] { x + y } }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Expression {
+            expression: Expression::Foreach { body: outer_body, .. }
+        } = &ast.statements[0] {
+            // Outer body should be a block containing a foreach
+            match outer_body.as_ref() {
+                Expression::Block { value, .. } => {
+                    match value.as_deref() {
+                        Some(Expression::Foreach { .. }) => {},
+                        _ => panic!("Expected nested Foreach in block value"),
+                    }
+                },
+                _ => panic!("Expected Block body"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_foreach_with_block_statements() {
+        let ast = parse_src("foreach x in [1, 2] { let y = x * 2; y }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Expression {
+            expression: Expression::Foreach { body, .. }
+        } = &ast.statements[0] {
+            match body.as_ref() {
+                Expression::Block { statements, value, .. } => {
+                    assert_eq!(statements.len(), 1);
+                    assert!(matches!(&statements[0], Statement::Let { .. }));
+                    assert!(matches!(value.as_deref(), Some(Expression::Identifier { .. })));
+                },
+                _ => panic!("Expected Block body"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_foreach_with_call() {
+        let ast = parse_src("foreach item in get_list() { item }");
+        assert_eq!(ast.statements.len(), 1);
+        if let Statement::Expression {
+            expression: Expression::Foreach { iterable, .. }
+        } = &ast.statements[0] {
+            match iterable.as_ref() {
+                Expression::Call { .. } => {},
+                _ => panic!("Expected Call expression as iterable"),
+            }
+        }
+    }
+
+    #[test]
+    fn integration_test_foreach_parsing() {
+        let test_cases = vec![
+            "foreach x in [1, 2, 3] { x }",
+            r#"foreach (k, v) in {"a": 1} { v }"#,
+            "let r = foreach x in [1, 2] { x * 2 }",
+        ];
+
+        for test in test_cases {
+            println!("Testing: {}", test);
+            let ast = parse_src(test);
+            println!("  ✓ Parsed successfully: {} statements", ast.statements.len());
+            assert!(ast.statements.len() > 0);
+        }
+        println!("\n✓ All integration tests passed!");
     }
 }

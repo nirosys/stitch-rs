@@ -469,6 +469,74 @@ impl TypeChecker {
                 (result_type, *span)
             }
 
+            // Foreach expressions
+            Expression::Foreach {
+                pattern,
+                iterable,
+                body,
+                span,
+            } => {
+                use crate::ast::ForEachPattern;
+
+                // Type check iterable
+                let iter_typed = self.check_expression(iterable)?;
+
+                // Create new scope for loop body
+                self.env.push_scope();
+
+                // Bind pattern variables based on iterable type
+                match pattern {
+                    ForEachPattern::Single { name, span: pat_span } => {
+                        // For single pattern, iterable must be a List
+                        match &iter_typed.ty {
+                            Type::List(elem_ty) => {
+                                self.env.define(name.clone(), elem_ty.as_ref().clone());
+                            }
+                            _ => {
+                                return Err(TypeError::TypeMismatch {
+                                    expected: Type::List(Box::new(Type::Unknown)),
+                                    found: iter_typed.ty,
+                                    span: *pat_span,
+                                });
+                            }
+                        }
+                    }
+                    ForEachPattern::Tuple { names, span: pat_span } => {
+                        // For tuple pattern, iterable must be a Map
+                        match &iter_typed.ty {
+                            Type::Map(val_ty) => {
+                                if names.len() != 2 {
+                                    return Err(TypeError::TypeMismatch {
+                                        expected: Type::Map(Box::new(Type::Unknown)),
+                                        found: iter_typed.ty,
+                                        span: *pat_span,
+                                    });
+                                }
+                                // First binding is key (always String)
+                                self.env.define(names[0].clone(), Type::String);
+                                // Second binding is value
+                                self.env.define(names[1].clone(), val_ty.as_ref().clone());
+                            }
+                            _ => {
+                                return Err(TypeError::TypeMismatch {
+                                    expected: Type::Map(Box::new(Type::Unknown)),
+                                    found: iter_typed.ty,
+                                    span: *pat_span,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Type check body
+                let _body_typed = self.check_expression(body)?;
+
+                self.env.pop_scope();
+
+                // Foreach evaluates to Unit for now
+                (Type::Unit, *span)
+            }
+
             // Block expressions
             Expression::Block {
                 statements,
