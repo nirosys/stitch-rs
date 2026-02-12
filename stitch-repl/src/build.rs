@@ -42,6 +42,7 @@ pub fn run_build(
     println!("✓ Compiled successfully to '{}'", output_path);
     println!("  Flows: {:?}", result.metadata.flows);
     println!("  Nodes: {:?}", result.metadata.nodes);
+    println!("  Functions: {:?}", result.metadata.functions.keys());
     println!("  WASM size: {} bytes", result.wasm_bytes.len());
 
     Ok(())

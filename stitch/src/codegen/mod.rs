@@ -57,6 +57,7 @@ pub struct CompilationMetadata {
     pub flows: Vec<String>,
     pub nodes: Vec<String>,
     pub node_functions: HashMap<String, u32>,
+    pub functions: HashMap<String, u32>,
 }
 
 #[derive(Default)]
@@ -92,8 +93,10 @@ impl Compiler {
         }
 
         // 4. Add regular functions
+        let mut plain_functions= HashMap::new();
         for func in &functions {
-            builder.add_function(func)?;
+            let func_id = builder.add_function(func)?;
+            plain_functions.insert(func.name.clone(), func_id);
         }
 
         // 5. Add DAG custom sections
@@ -110,6 +113,7 @@ impl Compiler {
                 flows: flows.iter().map(|f| f.name.clone()).collect(),
                 nodes: nodes.iter().map(|n| n.name.clone()).collect(),
                 node_functions,
+                functions: plain_functions
             },
         })
     }
