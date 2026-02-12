@@ -21,3 +21,6 @@ prost-types = "0.14"
 
 [build-dependencies]
 prost-build = "0.14"
+
+[dev-dependencies]
+wasmparser = "0.245.0"

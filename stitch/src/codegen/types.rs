@@ -1,5 +1,5 @@
 use wasm_encoder::{ValType, RefType, FuncType};
-use crate::ast::{TypeAnnotation, NodeDefinition};
+use crate::ast::{TypeAnnotation, NodeDefinition, FunctionDefinition};
 use crate::codegen::CodegenError;
 
 pub struct TypeMapper;
@@ -27,6 +27,23 @@ impl TypeMapper {
 
         let results: Vec<ValType> = node
             .outputs
+            .iter()
+            .map(|p| Self::to_wasm_type(&p.type_annotation))
+            .collect::<Result<_, _>>()?;
+
+        Ok(FuncType::new(params, results))
+    }
+
+    /// Get function signature for a regular function
+    pub fn function_signature(func: &FunctionDefinition) -> Result<FuncType, CodegenError> {
+        let params: Vec<ValType> = func
+            .parameters
+            .iter()
+            .map(|p| Self::to_wasm_type(&p.type_annotation))
+            .collect::<Result<_, _>>()?;
+
+        let results: Vec<ValType> = func
+            .return_types
             .iter()
             .map(|p| Self::to_wasm_type(&p.type_annotation))
             .collect::<Result<_, _>>()?;

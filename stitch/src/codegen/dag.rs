@@ -1,4 +1,4 @@
-use crate::ast::{Ast, Statement, NodeDefinition, FlowDefinition, FlowStatement};
+use crate::ast::{Ast, Statement, NodeDefinition, FunctionDefinition, FlowDefinition, FlowStatement};
 use crate::codegen::CodegenError;
 use std::collections::HashMap;
 
@@ -96,4 +96,16 @@ pub fn extract_node_definitions(ast: &Ast) -> Result<Vec<NodeDefinition>, Codege
     }
 
     Ok(nodes)
+}
+
+pub fn extract_function_definitions(ast: &Ast) -> Result<Vec<FunctionDefinition>, CodegenError> {
+    let mut functions = Vec::new();
+
+    for stmt in &ast.statements {
+        if let Statement::Function(func) = stmt {
+            functions.push(func.clone());
+        }
+    }
+
+    Ok(functions)
 }

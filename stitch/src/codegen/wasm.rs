@@ -1,6 +1,8 @@
 use wasm_encoder::*;
-use crate::ast::NodeDefinition;
+use crate::ast::{NodeDefinition, FunctionDefinition};
 use crate::codegen::{CodegenError, FlowDAG};
+use crate::codegen::types::TypeMapper;
+use crate::codegen::function::FunctionGenerator;
 
 pub struct WasmModuleBuilder {
     module: Module,
@@ -34,12 +36,63 @@ impl WasmModuleBuilder {
         Ok(())
     }
 
-    pub fn add_node_function(&mut self, _node: &NodeDefinition) -> Result<u32, CodegenError> {
+    pub fn add_node_function(&mut self, node: &NodeDefinition) -> Result<u32, CodegenError> {
         let func_idx = self.next_function_index;
         self.next_function_index += 1;
 
-        // TODO: Actual function generation
-        // For now, just reserve the index
+        // Get function signature from node inputs/outputs
+        let func_type = TypeMapper::node_signature(node)?;
+
+        // Add function type to type section
+        let type_idx = self.type_section.len();
+        self.type_section.ty().function(
+            func_type.params().iter().copied(),
+            func_type.results().iter().copied()
+        );
+
+        // Add function declaration to function section
+        self.function_section.function(type_idx);
+
+        // Generate function code
+        let mut generator = FunctionGenerator::new();
+        let function = generator.generate_from_node(node)?;
+
+        // Add function code to code section
+        self.code_section.function(&function);
+
+        Ok(func_idx)
+    }
+
+    pub fn add_function(&mut self, func: &FunctionDefinition) -> Result<u32, CodegenError> {
+        let func_idx = self.next_function_index;
+        self.next_function_index += 1;
+
+        // Get function signature
+        let func_type = TypeMapper::function_signature(func)?;
+
+        // Add to type section
+        let type_idx = self.type_section.len();
+        self.type_section.ty().function(
+            func_type.params().iter().copied(),
+            func_type.results().iter().copied()
+        );
+
+        // Add to function section
+        self.function_section.function(type_idx);
+
+        // Generate code
+        let mut generator = FunctionGenerator::new();
+        let function = generator.generate_from_function(func)?;
+
+        // Add to code section
+        self.code_section.function(&function);
+
+        // Export function by name (enables calling from runtime)
+        self.export_section.export(
+            &func.name,
+            ExportKind::Func,
+            func_idx
+        );
 
         Ok(func_idx)
     }
