@@ -845,12 +845,12 @@ pub struct TypedExpression {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse_tokens;
+    use crate::parser::parse_tokens_fragment;
     use crate::lexer::tokenize;
 
     fn typecheck_src(src: &str) -> Result<TypedAst, Vec<TypeError>> {
         let (tokens, _) = tokenize(src);
-        let (ast, _) = parse_tokens(&tokens, src.len());
+        let (ast, _) = parse_tokens_fragment(&tokens, src.len());
         let ast = ast.expect("Parse failed");
 
         let mut checker = TypeChecker::new();

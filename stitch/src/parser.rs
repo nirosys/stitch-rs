@@ -695,8 +695,84 @@ where
     })
 }
 
-/// Creates a parser for a complete program.
-fn program_parser<'tokens, 'src: 'tokens, I>(
+/// Creates a parser for statements allowed at the top level (definitions only).
+/// This parser enforces the top-level context restriction: only flow, node, and function
+/// definitions are allowed at the top level. Let statements and expression statements
+/// must be inside node or function bodies.
+fn statement_parser_strict<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Statement, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    let flow_stmt = flow_parser().map(Statement::Flow);
+
+    let node_stmt = just(Token::Node)
+        .ignore_then(select! { Token::Identifier(name) => name.clone() })
+        .then(parameter_list_parser())
+        .then(
+            just(Token::Arrow)
+                .ignore_then(parameter_list_parser())
+                .or_not()
+        )
+        .then(
+            statement_parser()  // Use full statement parser for node bodies
+                .repeated()
+                .collect::<Vec<_>>()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace))
+        )
+        .map_with(|(((name, inputs), outputs), body), e| NodeDefinition {
+            name,
+            inputs,
+            outputs: outputs.unwrap_or_default(),
+            body,
+            span: e.span(),
+        })
+        .map(Statement::Node);
+
+    let function_stmt = just(Token::Function)
+        .ignore_then(select! { Token::Identifier(name) => name.clone() })
+        .then(parameter_list_parser())
+        .then(
+            just(Token::Arrow)
+                .ignore_then(parameter_list_parser())
+                .or_not()
+        )
+        .then(
+            statement_parser()  // Use full statement parser for function bodies
+                .repeated()
+                .collect::<Vec<_>>()
+                .delimited_by(just(Token::LBrace), just(Token::RBrace))
+        )
+        .map_with(|(((name, parameters), return_types), body), e| FunctionDefinition {
+            name,
+            parameters,
+            return_types: return_types.unwrap_or_default(),
+            body: FunctionBody::Block(body),
+            span: e.span(),
+        })
+        .map(Statement::Function);
+
+    // NOTE: Omit let_stmt and expr_stmt - only definitions allowed at top level
+    choice((flow_stmt, node_stmt, function_stmt))
+        .labelled("top-level definition (flow, node, or function)")
+}
+
+/// Creates a parser for complete programs with strict top-level rules.
+/// This is the production parser that enforces top-level context restrictions.
+fn program_parser_strict<'tokens, 'src: 'tokens, I>(
+) -> impl Parser<'tokens, I, Ast, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
+where
+    I: Input<'tokens, Token = Token, Span = SimpleSpan>,
+{
+    statement_parser_strict()
+        .repeated()
+        .collect::<Vec<_>>()
+        .map(|statements| Ast { statements })
+}
+
+/// Creates a parser for a complete program (relaxed mode, allows any statement).
+/// This parser is used for testing fragments and may be useful for REPL/scripting.
+fn program_parser_relaxed<'tokens, 'src: 'tokens, I>(
 ) -> impl Parser<'tokens, I, Ast, extra::Err<Rich<'tokens, Token, SimpleSpan>>> + Clone
 where
     I: Input<'tokens, Token = Token, Span = SimpleSpan>,
@@ -707,14 +783,30 @@ where
         .map(|statements| Ast { statements })
 }
 
-/// Parse a token stream into an AST.
+/// Parse a token stream into an AST using strict top-level rules.
+/// This is the production parser that enforces top-level context restrictions:
+/// only flow, node, and function definitions are allowed at the top level.
 pub fn parse_tokens(
     tokens: &[Spanned<Token>],
     src_len: usize,
 ) -> (Option<Ast>, Vec<Rich<'_, Token, SimpleSpan>>) {
     let eoi = SimpleSpan::from(src_len..src_len);
     let input = tokens.map(eoi, |(tok, span)| (tok, span));
-    program_parser()
+    program_parser_strict()
+        .parse(input)
+        .into_output_errors()
+}
+
+/// Parse a token stream into an AST using relaxed rules (allows any statement at top level).
+/// This parser is used for testing language feature fragments and may be useful for
+/// REPL/scripting environments where users want to evaluate individual expressions.
+pub fn parse_tokens_fragment(
+    tokens: &[Spanned<Token>],
+    src_len: usize,
+) -> (Option<Ast>, Vec<Rich<'_, Token, SimpleSpan>>) {
+    let eoi = SimpleSpan::from(src_len..src_len);
+    let input = tokens.map(eoi, |(tok, span)| (tok, span));
+    program_parser_relaxed()
         .parse(input)
         .into_output_errors()
 }
@@ -732,7 +824,7 @@ mod tests {
             lex_errs
         );
 
-        let (ast, parse_errs) = parse_tokens(&tokens, src.len());
+        let (ast, parse_errs) = parse_tokens_fragment(&tokens, src.len());
         assert!(
             parse_errs.is_empty(),
             "Unexpected parser errors: {:?}",
@@ -2828,5 +2920,58 @@ fn calculateSum(numbers: List) -> (sum: i32) {
         let src = "fn compute(x: i32) -> (result: i32) { let result = if x > 0 { x * 2 } else { 0 }; }";
         let ast = parse_src(src);
         assert_eq!(ast.statements.len(), 1);
+    }
+
+    // Top-level context syntax enforcement tests
+
+    #[test]
+    fn test_strict_top_level_accepts_definitions() {
+        let src = "
+            flow main { let x = Node{}; }
+            node Add(a: i32, b: i32) -> (sum: i32) { let sum = a + b; }
+            fn multiply(a: i32, b: i32) -> (result: i32) { let result = a * b; }
+        ";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(parse_errs.is_empty(), "Valid definitions should parse: {:?}", parse_errs);
+        assert!(ast.is_some());
+        assert_eq!(ast.unwrap().statements.len(), 3);
+    }
+
+    #[test]
+    fn test_strict_top_level_rejects_expression_statement() {
+        let src = "if true { 1 } else { 2 }";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject expression at top level");
+    }
+
+    #[test]
+    fn test_strict_top_level_rejects_foreach_statement() {
+        let src = "foreach x in [1, 2, 3] { x }";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject foreach at top level");
+    }
+
+    #[test]
+    fn test_strict_top_level_rejects_assignment() {
+        let src = "x = 5;";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject assignment at top level");
+    }
+
+    #[test]
+    fn test_strict_top_level_rejects_let_statement() {
+        let src = "let x = 1;";
+        let (tokens, lex_errs) = tokenize(src);
+        assert!(lex_errs.is_empty());
+        let (_ast, parse_errs) = parse_tokens(&tokens, src.len());
+        assert!(!parse_errs.is_empty(), "Should reject let at top level");
     }
 }
